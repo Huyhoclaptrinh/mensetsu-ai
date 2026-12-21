@@ -1,0 +1,519 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Mic,
+  Volume2,
+  Eye,
+  EyeOff,
+  Send,
+  Loader2,
+  CheckCircle2,
+  FileText,
+  StopCircle,
+  AlertCircle,
+} from 'lucide-react';
+import type {
+  ApiSettings,
+  ChatMessage,
+  InterviewConfig,
+  InterviewPlan,
+} from '../types';
+import type { TranslationStrings } from '../i18n/translations';
+import { MAX_INTERVIEW_TURNS, type InterviewState } from '../lib/stateMachine';
+import {
+  isWebSpeechSttSupported,
+  stopSpeaking,
+  transcribeWithGroq,
+} from '../lib/speech';
+
+interface InterviewScreenProps {
+  plan: InterviewPlan;
+  config: InterviewConfig;
+  settings: ApiSettings;
+  state: InterviewState;
+  messages: ChatMessage[];
+  isThinking: boolean;
+  isSpeaking: boolean;
+  errorMsg: string | null;
+  onReplayLast: () => void;
+  onSendAnswer: (text: string) => void;
+  onEndEarly: () => void;
+  onViewReport: () => void;
+  t: TranslationStrings;
+}
+
+interface SpeechRecognitionInstance {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null;
+  onerror: ((event: { error: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+interface SpeechRecognitionEventLike {
+  resultIndex: number;
+  results: {
+    length: number;
+    [index: number]: {
+      isFinal: boolean;
+      [altIndex: number]: { transcript: string };
+    };
+  };
+}
+
+export function InterviewScreen({
+  plan,
+  config,
+  settings,
+  state,
+  messages,
+  isThinking,
+  isSpeaking,
+  errorMsg,
+  onReplayLast,
+  onSendAnswer,
+  onEndEarly,
+  onViewReport,
+  t,
+}: InterviewScreenProps) {
+  const [showSubtitles, setShowSubtitles] = useState(true);
+  const [isRecording, setIsRecording] = useState(false);
+  const [isTranscribing, setIsTranscribing] = useState(false);
+  const [liveTranscript, setLiveTranscript] = useState('');
+  const [typedAnswer, setTypedAnswer] = useState('');
+  const [sttError, setSttError] = useState<string | null>(null);
+
+  const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
+  const finalTranscriptRef = useRef('');
+  const interimTranscriptRef = useRef('');
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const isRecordingRef = useRef(false);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+
+  const speechSupported = isWebSpeechSttSupported();
+  const canSpeak = !state.isEnded && !isThinking && !isTranscribing;
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages, isThinking, liveTranscript]);
+
+  const startRecording = useCallback(async () => {
+    if (!canSpeak || isRecordingRef.current) return;
+    stopSpeaking();
+    setSttError(null);
+    setLiveTranscript('');
+    finalTranscriptRef.current = '';
+    interimTranscriptRef.current = '';
+
+    // Groq Whisper mode via MediaRecorder
+    if (settings.sttEngine === 'groq-whisper') {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const recorder = new MediaRecorder(stream);
+        audioChunksRef.current = [];
+        recorder.ondataavailable = (e) => {
+          if (e.data.size > 0) audioChunksRef.current.push(e.data);
+        };
+        recorder.start();
+        mediaRecorderRef.current = recorder;
+        isRecordingRef.current = true;
+        setIsRecording(true);
+      } catch (err) {
+        setSttError(err instanceof Error ? err.message : 'Microphone access denied');
+      }
+      return;
+    }
+
+    // Default: Web Speech API realtime STT
+    if (!speechSupported) {
+      setSttError(t.speechNotSupported);
+      return;
+    }
+
+    const SpeechRecognitionCtor = (
+      window as unknown as {
+        SpeechRecognition?: new () => SpeechRecognitionInstance;
+        webkitSpeechRecognition?: new () => SpeechRecognitionInstance;
+      }
+    ).SpeechRecognition ||
+      (
+        window as unknown as {
+          webkitSpeechRecognition?: new () => SpeechRecognitionInstance;
+        }
+      ).webkitSpeechRecognition;
+
+    if (!SpeechRecognitionCtor) {
+      setSttError(t.speechNotSupported);
+      return;
+    }
+
+    try {
+      const recognition = new SpeechRecognitionCtor();
+      recognition.lang = config.interviewLang;
+      recognition.continuous = true;
+      recognition.interimResults = true;
+
+      recognition.onresult = (event) => {
+        let finalStr = '';
+        let interimStr = '';
+        for (let i = 0; i < event.results.length; i++) {
+          const result = event.results[i];
+          if (result.isFinal) {
+            finalStr += result[0].transcript;
+          } else {
+            interimStr += result[0].transcript;
+          }
+        }
+        finalTranscriptRef.current = finalStr;
+        interimTranscriptRef.current = interimStr;
+        setLiveTranscript((finalStr + interimStr).trim());
+      };
+
+      recognition.onerror = (event) => {
+        if (event.error !== 'no-speech' && event.error !== 'aborted') {
+          setSttError(`Speech recognition error: ${event.error}`);
+        }
+      };
+
+      recognition.start();
+      recognitionRef.current = recognition;
+      isRecordingRef.current = true;
+      setIsRecording(true);
+    } catch (err) {
+      setSttError(err instanceof Error ? err.message : 'Failed to start microphone');
+    }
+  }, [canSpeak, config.interviewLang, settings.sttEngine, speechSupported, t.speechNotSupported]);
+
+  const stopRecordingAndSend = useCallback(async () => {
+    if (!isRecordingRef.current) return;
+    isRecordingRef.current = false;
+    setIsRecording(false);
+
+    // Groq Whisper mode
+    if (settings.sttEngine === 'groq-whisper' && mediaRecorderRef.current) {
+      const recorder = mediaRecorderRef.current;
+      mediaRecorderRef.current = null;
+
+      await new Promise<void>((resolve) => {
+        recorder.onstop = () => resolve();
+        recorder.stop();
+      });
+
+      recorder.stream.getTracks().forEach((track) => track.stop());
+      const blob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
+      if (blob.size < 500) return;
+
+      setIsTranscribing(true);
+      try {
+        const text = await transcribeWithGroq({
+          audioBlob: blob,
+          lang: config.interviewLang,
+          settings,
+        });
+        if (text) {
+          onSendAnswer(text);
+        }
+      } catch (err) {
+        setSttError(err instanceof Error ? err.message : 'Whisper transcription failed');
+      } finally {
+        setIsTranscribing(false);
+      }
+      return;
+    }
+
+    // Web Speech API mode
+    const recognition = recognitionRef.current;
+    recognitionRef.current = null;
+    if (recognition) {
+      try {
+        recognition.stop();
+      } catch {
+        // ignore
+      }
+    }
+
+    // Brief delay so final onresult flushes
+    setTimeout(() => {
+      const combined = (finalTranscriptRef.current + ' ' + interimTranscriptRef.current).trim();
+      setLiveTranscript('');
+      if (combined) {
+        onSendAnswer(combined);
+      }
+    }, 280);
+  }, [config.interviewLang, onSendAnswer, settings]);
+
+  // Global Push-to-Talk via Spacebar (ignoring inputs/textareas)
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== 'Space' || e.repeat) return;
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || (e.target as HTMLElement)?.isContentEditable) {
+        return;
+      }
+      e.preventDefault();
+      void startRecording();
+    };
+
+    const handleKeyUp = (e: KeyboardEvent) => {
+      if (e.code !== 'Space') return;
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || (e.target as HTMLElement)?.isContentEditable) {
+        return;
+      }
+      e.preventDefault();
+      void stopRecordingAndSend();
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keyup', handleKeyUp);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
+    };
+  }, [startRecording, stopRecordingAndSend]);
+
+  const handleTextSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = typedAnswer.trim();
+    if (!cleaned || !canSpeak) return;
+    setTypedAnswer('');
+    onSendAnswer(cleaned);
+  };
+
+  const currentStage = plan.stages[state.currentStageIndex] || plan.stages[0];
+
+  return (
+    <div className="mx-auto flex h-[calc(100vh-65px)] max-w-4xl flex-col px-4 py-4 sm:px-6">
+      {/* Top Progress Bar */}
+      <div className="mb-3 rounded-2xl border border-slate-200 bg-white p-3.5 shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-2">
+              <span className="inline-flex items-center rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-semibold text-indigo-700">
+                {t.stageProgress} {state.currentStageIndex + 1}/{plan.stages.length}
+              </span>
+              <span className="text-sm font-semibold text-slate-900">
+                {currentStage?.title}
+              </span>
+              <span className="hidden text-xs text-slate-500 sm:inline">
+                ({currentStage?.title_local})
+              </span>
+            </div>
+            <p className="mt-0.5 text-xs text-slate-500">{plan.role_summary}</p>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span className="rounded-lg bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-600">
+              {t.turnProgress} {state.turnCount}/{MAX_INTERVIEW_TURNS}
+            </span>
+            <button
+              type="button"
+              onClick={() => setShowSubtitles((v) => !v)}
+              className="flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
+              title={showSubtitles ? t.hideSubtitles : t.showSubtitles}
+            >
+              {showSubtitles ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              <span className="hidden sm:inline">
+                {showSubtitles ? t.hideSubtitles : t.showSubtitles}
+              </span>
+            </button>
+            {!state.isEnded && (
+              <button
+                type="button"
+                onClick={onEndEarly}
+                className="flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-100"
+              >
+                <StopCircle className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">{t.endEarly}</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Stage dots */}
+        <div className="mt-3 flex gap-1.5">
+          {plan.stages.map((st, idx) => (
+            <div
+              key={st.id}
+              title={`${st.title} (${st.title_local})`}
+              className={`h-1.5 flex-1 rounded-full transition-colors ${
+                idx < state.currentStageIndex || state.isEnded
+                  ? 'bg-emerald-500'
+                  : idx === state.currentStageIndex
+                    ? 'bg-indigo-600'
+                    : 'bg-slate-200'
+              }`}
+            />
+          ))}
+        </div>
+      </div>
+
+      {/* Chat Transcript Area */}
+      <div className="flex-1 space-y-3.5 overflow-y-auto rounded-2xl border border-slate-200 bg-white p-4 shadow-xs sm:p-5">
+        {messages.map((msg, index) => {
+          const isInterviewer = msg.role === 'interviewer';
+          const isLastInterviewer =
+            isInterviewer && index === messages.length - 1;
+
+          return (
+            <div
+              key={msg.id}
+              className={`flex flex-col ${isInterviewer ? 'items-start' : 'items-end'}`}
+            >
+              <div className="mb-1 flex items-center gap-2 text-[11px] font-medium text-slate-400">
+                <span>{isInterviewer ? plan.interviewer_name : 'You'}</span>
+                {msg.stageTitle && isInterviewer && (
+                  <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">
+                    {msg.stageTitle}
+                  </span>
+                )}
+              </div>
+
+              <div
+                className={`max-w-[85%] rounded-2xl px-4 py-3 text-sm leading-relaxed ${
+                  isInterviewer
+                    ? 'rounded-tl-sm bg-slate-100 text-slate-900'
+                    : 'rounded-tr-sm bg-indigo-600 text-white'
+                }`}
+              >
+                {isInterviewer && !showSubtitles ? (
+                  <span className="italic text-slate-400">
+                    [Audio only — {t.showSubtitles}]
+                  </span>
+                ) : (
+                  msg.text
+                )}
+              </div>
+
+              {isLastInterviewer && (
+                <button
+                  type="button"
+                  onClick={onReplayLast}
+                  className="mt-1.5 flex items-center gap-1 text-xs font-medium text-indigo-600 hover:text-indigo-700"
+                >
+                  <Volume2 className="h-3.5 w-3.5" />
+                  {isSpeaking ? t.aiSpeaking : t.replayAudio}
+                </button>
+              )}
+
+              {isInterviewer && msg.turnNote && (
+                <div className="mt-1 max-w-[85%] text-[11px] text-slate-400">
+                  <span className="font-medium">{t.turnNoteLabel}:</span> {msg.turnNote}
+                </div>
+              )}
+            </div>
+          );
+        })}
+
+        {isThinking && (
+          <div className="flex items-center gap-2 text-xs font-medium text-slate-500">
+            <Loader2 className="h-4 w-4 animate-spin text-indigo-600" />
+            <span>{t.aiThinking}</span>
+          </div>
+        )}
+
+        {liveTranscript && (
+          <div className="flex justify-end">
+            <div className="max-w-[85%] rounded-2xl rounded-tr-sm border border-indigo-200 bg-indigo-50 px-4 py-2.5 text-sm text-indigo-900">
+              {liveTranscript}
+              <span className="ml-1 inline-block h-3 w-1 animate-pulse bg-indigo-500" />
+            </div>
+          </div>
+        )}
+
+        <div ref={chatEndRef} />
+      </div>
+
+      {/* Errors */}
+      {(errorMsg || sttError) && (
+        <div className="mt-2.5 flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs text-rose-700">
+          <AlertCircle className="h-4 w-4 shrink-0" />
+          <span>{errorMsg || sttError}</span>
+        </div>
+      )}
+
+      {/* Bottom Controls: Completed CTA vs Push-to-Talk */}
+      <div className="mt-3">
+        {state.isEnded ? (
+          <div className="flex flex-col items-center justify-between gap-3 rounded-2xl border border-emerald-200 bg-emerald-50 p-4 sm:flex-row">
+            <div className="flex items-center gap-2.5">
+              <CheckCircle2 className="h-6 w-6 text-emerald-600" />
+              <span className="text-sm font-semibold text-emerald-900">
+                {t.interviewCompletedTitle}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={onViewReport}
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-6 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-emerald-700 sm:w-auto"
+            >
+              <FileText className="h-4 w-4" />
+              {t.viewDetailedReport}
+            </button>
+          </div>
+        ) : (
+          <div className="space-y-2.5 rounded-2xl border border-slate-200 bg-white p-3.5 shadow-xs">
+            {/* Push-to-Talk Mic Button */}
+            <div className="flex flex-col items-center gap-2">
+              <div className="relative">
+                {isRecording && (
+                  <span className="animate-pulse-ring absolute inset-0 rounded-full bg-rose-400" />
+                )}
+                <button
+                  type="button"
+                  disabled={!canSpeak}
+                  onPointerDown={() => void startRecording()}
+                  onPointerUp={() => void stopRecordingAndSend()}
+                  onPointerLeave={() => {
+                    if (isRecordingRef.current) void stopRecordingAndSend();
+                  }}
+                  className={`relative flex h-14 w-14 select-none items-center justify-center rounded-full shadow-md transition-all disabled:cursor-not-allowed disabled:opacity-40 ${
+                    isRecording
+                      ? 'scale-105 bg-rose-600 text-white'
+                      : 'bg-indigo-600 text-white hover:bg-indigo-700'
+                  }`}
+                >
+                  {isTranscribing ? (
+                    <Loader2 className="h-6 w-6 animate-spin" />
+                  ) : (
+                    <Mic className="h-6 w-6" />
+                  )}
+                </button>
+              </div>
+              <span className="text-xs font-medium text-slate-500">
+                {isRecording
+                  ? `${t.listeningNow} (${t.releaseToSend})`
+                  : isThinking
+                    ? t.aiThinking
+                    : t.holdSpaceToSpeak}
+              </span>
+            </div>
+
+            {/* Text Fallback Input */}
+            <form onSubmit={handleTextSubmit} className="flex gap-2">
+              <input
+                type="text"
+                value={typedAnswer}
+                onChange={(e) => setTypedAnswer(e.target.value)}
+                disabled={!canSpeak}
+                placeholder={t.textFallbackPlaceholder}
+                className="flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm focus:border-indigo-500 focus:bg-white focus:outline-none disabled:opacity-50"
+              />
+              <button
+                type="submit"
+                disabled={!canSpeak || !typedAnswer.trim()}
+                className="flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-40"
+              >
+                <Send className="h-3.5 w-3.5" />
+                <span>{t.sendAnswer}</span>
+              </button>
+            </form>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

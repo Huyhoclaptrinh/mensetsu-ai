@@ -1,0 +1,352 @@
+import type {
+  ApiSettings,
+  AppLang,
+  ChatMessage,
+  InterviewConfig,
+  InterviewPlan,
+  InterviewReport,
+  TurnControllerResponse,
+} from '../types';
+
+const APP_LANG_NAME: Record<AppLang, string> = {
+  vi: 'Vietnamese (Tiếng Việt)',
+  en: 'English',
+  ja: 'Japanese (日本語)',
+};
+
+const INTERVIEW_LANG_NAME: Record<string, string> = {
+  'ja-JP': 'Japanese (日本語)',
+  'en-US': 'English',
+};
+
+const PERSONA_DESC: Record<string, string> = {
+  friendly: 'Warm, encouraging, polite, uses gentle aizuchi (相槌) and puts the candidate at ease.',
+  strict: 'Formal, concise, expects clear and well-structured answers, notices lack of Keigo or vagueness.',
+  probing: 'Curious and analytical, frequently asks "why" and specific situational follow-ups to test depth.',
+};
+
+const LEVEL_DESC: Record<string, string> = {
+  'N4-N3': 'Simple, clear vocabulary and short sentences (JLPT N4–N3 level). Avoid overly complex honorifics.',
+  'N2-N1': 'Natural everyday/workplace Japanese (JLPT N2–N1 level) with standard polite form (Desu/Masu).',
+  keigo: 'Authentic Japanese business Keigo (尊敬語・謙譲語・丁寧語) as used in real Japanese corporate interviews.',
+};
+
+interface GeminiSchema {
+  type: string;
+  properties?: Record<string, GeminiSchema>;
+  items?: GeminiSchema;
+  required?: string[];
+  enum?: string[];
+}
+
+async function callGeminiStructured<T>(
+  settings: ApiSettings,
+  systemInstruction: string,
+  userPrompt: string,
+  responseSchema: GeminiSchema,
+  temperature = 0.6
+): Promise<T> {
+  const apiKey = settings.geminiApiKey.trim();
+  if (!apiKey) {
+    throw new Error('Gemini API key is missing.');
+  }
+
+  const model = settings.geminiModel.trim() || 'gemini-2.5-flash';
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      systemInstruction: {
+        parts: [{ text: systemInstruction }],
+      },
+      contents: [
+        {
+          role: 'user',
+          parts: [{ text: userPrompt }],
+        },
+      ],
+      generationConfig: {
+        temperature,
+        responseMimeType: 'application/json',
+        responseSchema,
+      },
+    }),
+  });
+
+  if (!response.ok) {
+    const errText = await response.text().catch(() => '');
+    throw new Error(`Gemini API error (${response.status}): ${errText.slice(0, 300)}`);
+  }
+
+  const data = (await response.json()) as {
+    candidates?: Array<{
+      content?: { parts?: Array<{ text?: string }> };
+    }>;
+  };
+
+  const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+  if (!text) {
+    throw new Error('Empty response from Gemini API.');
+  }
+
+  return JSON.parse(text) as T;
+}
+
+/**
+ * Step 2: Pre-Interview Planner
+ * Called ONCE before the interview starts to build a 5-6 stage InterviewPlan tailored to the JD.
+ */
+export async function generateInterviewPlan(
+  settings: ApiSettings,
+  config: InterviewConfig,
+  appLang: AppLang
+): Promise<InterviewPlan> {
+  const interviewLangName = INTERVIEW_LANG_NAME[config.interviewLang] || config.interviewLang;
+  const appLangName = APP_LANG_NAME[appLang];
+
+  const systemInstruction = `You are an expert Japanese HR interviewer and interview designer.
+Design a realistic, structured 6-stage interview plan tailored to the provided Job Description (JD) and interview type.
+
+LANGUAGE RULES (CRITICAL):
+- "interviewer_name", "opening_line", "stages[].title", and "stages[].sample_questions" MUST be written in ${interviewLangName}.
+- "role_summary", "stages[].title_local", and "stages[].goal" MUST be written in ${appLangName}.
+- Match the language level: ${LEVEL_DESC[config.level]}
+- Match the interviewer persona: ${PERSONA_DESC[config.persona]}
+
+STAGE STRUCTURE GUIDELINES:
+- Always produce 6 stages in logical order.
+- For "baito": greeting (自己紹介), motivation (志望動機), shift_logistics (シフト・通勤・土日祝), experience_scenario (接客・状況質問), reverse_question (逆質問), closing (終了挨拶).
+- For "shukatsu": greeting (自己紹介), motivation (志望動機), gakuchika (ガクチカ・強み), role_fit_scenario (業務適性・キャリア), reverse_question (逆質問), closing (終了挨拶).
+- For "tech": greeting (自己紹介), technical_background (技術経験・プロジェクト), deep_dive_architecture (設計・課題解決), teamwork_process (チーム開発・進め方), reverse_question (逆質問), closing (終了挨拶).
+- For "free": 6 natural conversation/interview stages tailored to the prompt, ending with reverse_question and closing.
+- "opening_line" should be the interviewer's natural first spoken greeting + first question for Stage 0 (concise, spoken-style, 2–3 sentences).`;
+
+  const userPrompt = `Interview Type: ${config.interviewType}
+Interview Language: ${interviewLangName}
+UI/Note Language: ${appLangName}
+Target Level: ${config.level}
+Interviewer Persona: ${config.persona}
+
+Job Description (JD):
+${config.jdText.trim() || '(No JD provided — design a standard realistic interview for this type.)'}`;
+
+  const schema: GeminiSchema = {
+    type: 'OBJECT',
+    properties: {
+      role_summary: { type: 'STRING' },
+      interviewer_name: { type: 'STRING' },
+      opening_line: { type: 'STRING' },
+      stages: {
+        type: 'ARRAY',
+        items: {
+          type: 'OBJECT',
+          properties: {
+            id: { type: 'STRING' },
+            title: { type: 'STRING' },
+            title_local: { type: 'STRING' },
+            goal: { type: 'STRING' },
+            sample_questions: {
+              type: 'ARRAY',
+              items: { type: 'STRING' },
+            },
+          },
+          required: ['id', 'title', 'title_local', 'goal', 'sample_questions'],
+        },
+      },
+    },
+    required: ['role_summary', 'interviewer_name', 'opening_line', 'stages'],
+  };
+
+  return callGeminiStructured<InterviewPlan>(settings, systemInstruction, userPrompt, schema, 0.7);
+}
+
+/**
+ * Step 3: Turn-by-Turn Controller
+ * Evaluates the candidate's latest answer and returns structured JSON controlling the interview flow.
+ */
+export async function generateNextTurn(params: {
+  settings: ApiSettings;
+  config: InterviewConfig;
+  appLang: AppLang;
+  plan: InterviewPlan;
+  history: ChatMessage[];
+  currentStageIndex: number;
+  followUpCount: number;
+  turnCount: number;
+  maxTurns: number;
+  forceNextStage: boolean;
+  forceEnd: boolean;
+}): Promise<TurnControllerResponse> {
+  const {
+    settings,
+    config,
+    appLang,
+    plan,
+    history,
+    currentStageIndex,
+    followUpCount,
+    turnCount,
+    maxTurns,
+    forceNextStage,
+    forceEnd,
+  } = params;
+
+  const interviewLangName = INTERVIEW_LANG_NAME[config.interviewLang] || config.interviewLang;
+  const appLangName = APP_LANG_NAME[appLang];
+  const lastStageIdx = plan.stages.length - 1;
+
+  const systemInstruction = `You are ${plan.interviewer_name}, conducting a realistic live interview.
+
+LANGUAGE RULES (CRITICAL):
+- "reaction_and_question" MUST be written in ${interviewLangName}, spoken naturally (no markdown, no bullet points, no stage labels — pure spoken dialogue, 1 to 3 sentences).
+- "turn_note" MUST be a brief 1-sentence internal coaching note written in ${appLangName}.
+- Language level: ${LEVEL_DESC[config.level]}
+- Persona: ${PERSONA_DESC[config.persona]}
+
+INTERVIEW FLOW & STATE MACHINE RULES:
+- React naturally to what the candidate just said using authentic aizuchi (e.g., なるほど、承知しました、素晴らしいですね in Japanese) before asking the next question.
+- Choose "action":
+  1. "follow_up": Use ONLY if the candidate's answer is too short, vague, or misses key details for the current stage. Keep next_stage_index = ${currentStageIndex}.
+  2. "next_stage": Use when the current stage's goal is satisfied. Set next_stage_index = ${Math.min(currentStageIndex + 1, lastStageIdx)} and smoothly transition to that stage's topic.
+  3. "end_interview": Use when the candidate has finished the reverse_question stage (or closing stage) and you are delivering the final closing remarks (thanking them and stating when results will be shared).
+${forceNextStage ? `\nHARD CONSTRAINT: follow_up_count has reached the limit (2). You MUST NOT use "follow_up". You MUST transition to stage ${Math.min(currentStageIndex + 1, lastStageIdx)} ("next_stage") or "end_interview" if at the final stage.` : ''}
+${forceEnd ? `\nHARD CONSTRAINT: The interview has reached the maximum turns (${maxTurns}) or the closing stage. You MUST set action = "end_interview" and deliver a warm, realistic closing statement.` : ''}`;
+
+  const formattedHistory = history
+    .map((m) => `${m.role === 'interviewer' ? 'Interviewer' : 'Candidate'}: ${m.text}`)
+    .join('\n');
+
+  const userPrompt = `Job Description Summary: ${plan.role_summary}
+Full JD:
+${config.jdText.trim().slice(0, 2500)}
+
+Interview Plan (Stages):
+${JSON.stringify(plan.stages, null, 2)}
+
+Current State:
+- current_stage_index: ${currentStageIndex} (${plan.stages[currentStageIndex]?.id || 'unknown'})
+- follow_up_count_in_current_stage: ${followUpCount}
+- turn_count: ${turnCount} / ${maxTurns}
+
+Conversation History so far:
+${formattedHistory}
+
+Generate the next structured JSON response.`;
+
+  const schema: GeminiSchema = {
+    type: 'OBJECT',
+    properties: {
+      reaction_and_question: { type: 'STRING' },
+      action: {
+        type: 'STRING',
+        enum: ['follow_up', 'next_stage', 'end_interview'],
+      },
+      next_stage_index: { type: 'INTEGER' },
+      turn_note: { type: 'STRING' },
+    },
+    required: ['reaction_and_question', 'action', 'next_stage_index', 'turn_note'],
+  };
+
+  return callGeminiStructured<TurnControllerResponse>(
+    settings,
+    systemInstruction,
+    userPrompt,
+    schema,
+    0.65
+  );
+}
+
+/**
+ * Step 4: Post-Interview Report
+ * Evaluates the full transcript against the JD on 4 axes with strict language separation.
+ */
+export async function generateInterviewReport(params: {
+  settings: ApiSettings;
+  config: InterviewConfig;
+  appLang: AppLang;
+  plan: InterviewPlan;
+  history: ChatMessage[];
+}): Promise<InterviewReport> {
+  const { settings, config, appLang, plan, history } = params;
+  const interviewLangName = INTERVIEW_LANG_NAME[config.interviewLang] || config.interviewLang;
+  const appLangName = APP_LANG_NAME[appLang];
+
+  const systemInstruction = `You are a senior Japanese recruitment coach and language tutor evaluating a completed mock interview.
+
+LANGUAGE SEPARATION RULES (STRICTLY ENFORCE):
+- "pass_probability", "summary", "strengths", "improvements", "corrections[].explanation", "cultural_tips", and "sample_answers[].why_it_works" MUST be written in ${appLangName}.
+- "corrections[].user_said", "corrections[].better_version", "sample_answers[].question", and "sample_answers[].model_answer" MUST be written in ${interviewLangName}.
+
+EVALUATION AXES:
+1. Overall Score (0-100) & Pass Probability estimate based on JD match, clarity, and communication.
+2. Language & Keigo Corrections: Pick up to 5 real sentences the candidate actually spoke that can be improved in naturalness, grammar, or Japanese Keigo (敬語). Do NOT invent sentences the candidate didn't say.
+3. Content & Japanese Cultural Etiquette: Evaluate relevance to the JD, quality of reverse questions (逆質問), politeness, and any Japanese workplace cultural pitfalls.
+4. Model Sample Answers: Provide 2 polished sample answers in ${interviewLangName} for the questions where the candidate hesitated or gave weak answers.`;
+
+  const formattedHistory = history
+    .map((m, idx) => `[Turn ${idx + 1}] ${m.role === 'interviewer' ? 'Interviewer' : 'Candidate'}: ${m.text}`)
+    .join('\n');
+
+  const userPrompt = `Interview Type: ${config.interviewType}
+Target Level: ${config.level}
+Interviewer Persona: ${config.persona}
+Role Summary: ${plan.role_summary}
+
+Job Description (JD):
+${config.jdText.trim().slice(0, 3500)}
+
+Full Interview Transcript:
+${formattedHistory}
+
+Return the complete evaluation report as structured JSON.`;
+
+  const schema: GeminiSchema = {
+    type: 'OBJECT',
+    properties: {
+      overall_score: { type: 'INTEGER' },
+      pass_probability: { type: 'STRING' },
+      summary: { type: 'STRING' },
+      strengths: { type: 'ARRAY', items: { type: 'STRING' } },
+      improvements: { type: 'ARRAY', items: { type: 'STRING' } },
+      corrections: {
+        type: 'ARRAY',
+        items: {
+          type: 'OBJECT',
+          properties: {
+            user_said: { type: 'STRING' },
+            better_version: { type: 'STRING' },
+            explanation: { type: 'STRING' },
+          },
+          required: ['user_said', 'better_version', 'explanation'],
+        },
+      },
+      cultural_tips: { type: 'ARRAY', items: { type: 'STRING' } },
+      sample_answers: {
+        type: 'ARRAY',
+        items: {
+          type: 'OBJECT',
+          properties: {
+            question: { type: 'STRING' },
+            model_answer: { type: 'STRING' },
+            why_it_works: { type: 'STRING' },
+          },
+          required: ['question', 'model_answer', 'why_it_works'],
+        },
+      },
+    },
+    required: [
+      'overall_score',
+      'pass_probability',
+      'summary',
+      'strengths',
+      'improvements',
+      'corrections',
+      'cultural_tips',
+      'sample_answers',
+    ],
+  };
+
+  return callGeminiStructured<InterviewReport>(settings, systemInstruction, userPrompt, schema, 0.4);
+}
