@@ -96,6 +96,7 @@ export function InterviewScreen({
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const isRecordingRef = useRef(false);
+  const isHoldingRef = useRef(false);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
 
   const speechSupported = isWebSpeechSttSupported();
@@ -116,7 +117,8 @@ export function InterviewScreen({
   }, [messages, isThinking, liveTranscript]);
 
   const startRecording = useCallback(async () => {
-    if (!canSpeak || isRecordingRef.current) return;
+    if (!canSpeak || isHoldingRef.current || isRecordingRef.current) return;
+    isHoldingRef.current = true;
     stopSpeaking();
     setSttError(null);
     setLiveTranscript('');
@@ -125,18 +127,26 @@ export function InterviewScreen({
 
     // Audio-recording STT modes (Gemini Audio or Groq Whisper) via MediaRecorder
     if (settings.sttEngine === 'gemini-audio' || settings.sttEngine === 'groq-whisper') {
+      setIsRecording(true);
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        // If user already released the button/Spacebar while waiting for mic access, clean up immediately
+        if (!isHoldingRef.current) {
+          stream.getTracks().forEach((track) => track.stop());
+          setIsRecording(false);
+          return;
+        }
         const recorder = new MediaRecorder(stream);
         audioChunksRef.current = [];
         recorder.ondataavailable = (e) => {
           if (e.data.size > 0) audioChunksRef.current.push(e.data);
         };
-        recorder.start();
+        recorder.start(250);
         mediaRecorderRef.current = recorder;
         isRecordingRef.current = true;
-        setIsRecording(true);
       } catch (err) {
+        isHoldingRef.current = false;
+        setIsRecording(false);
         setSttError(err instanceof Error ? err.message : 'Microphone access denied');
       }
       return;
@@ -144,6 +154,7 @@ export function InterviewScreen({
 
     // Default: Web Speech API realtime STT
     if (!speechSupported) {
+      isHoldingRef.current = false;
       setSttError(t.speechNotSupported);
       return;
     }
@@ -161,6 +172,7 @@ export function InterviewScreen({
       ).webkitSpeechRecognition;
 
     if (!SpeechRecognitionCtor) {
+      isHoldingRef.current = false;
       setSttError(t.speechNotSupported);
       return;
     }
@@ -210,12 +222,18 @@ export function InterviewScreen({
       isRecordingRef.current = true;
       setIsRecording(true);
     } catch (err) {
+      isHoldingRef.current = false;
+      setIsRecording(false);
       setSttError(err instanceof Error ? err.message : 'Failed to start microphone');
     }
   }, [canSpeak, config.interviewLang, settings.sttEngine, speechSupported, t.speechNotSupported]);
 
   const stopRecordingAndSend = useCallback(async () => {
-    if (!isRecordingRef.current) return;
+    isHoldingRef.current = false;
+    if (!isRecordingRef.current) {
+      setIsRecording(false);
+      return;
+    }
     isRecordingRef.current = false;
     setIsRecording(false);
 
@@ -230,12 +248,19 @@ export function InterviewScreen({
 
       await new Promise<void>((resolve) => {
         recorder.onstop = () => resolve();
-        recorder.stop();
+        if (recorder.state !== 'inactive') {
+          recorder.stop();
+        } else {
+          resolve();
+        }
       });
 
       recorder.stream.getTracks().forEach((track) => track.stop());
       const blob = new Blob(audioChunksRef.current, { type: mimeType });
-      if (blob.size < 500) return;
+      if (blob.size < 200) {
+        setSttError('Recording was too short. Hold the button while speaking, then release.');
+        return;
+      }
 
       setIsTranscribing(true);
       try {
@@ -253,6 +278,8 @@ export function InterviewScreen({
               });
         if (text) {
           onSendAnswer(text);
+        } else {
+          setSttError('No speech detected. Please hold the button and speak clearly.');
         }
       } catch (err) {
         setSttError(err instanceof Error ? err.message : 'Audio transcription failed');
@@ -508,17 +535,25 @@ export function InterviewScreen({
             <div className="flex flex-col items-center gap-2">
               <div className="relative">
                 {isRecording && (
-                  <span className="animate-pulse-ring absolute inset-0 rounded-full bg-rose-400" />
+                  <span className="animate-pulse-ring pointer-events-none absolute inset-0 rounded-full bg-rose-400" />
                 )}
                 <button
                   type="button"
                   disabled={!canSpeak}
-                  onPointerDown={() => void startRecording()}
-                  onPointerUp={() => void stopRecordingAndSend()}
-                  onPointerLeave={() => {
-                    if (isRecordingRef.current) void stopRecordingAndSend();
+                  onPointerDown={(e) => {
+                    e.preventDefault();
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                    void startRecording();
                   }}
-                  className={`relative flex h-14 w-14 select-none items-center justify-center rounded-full shadow-md transition-all disabled:cursor-not-allowed disabled:opacity-40 ${
+                  onPointerUp={(e) => {
+                    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                      e.currentTarget.releasePointerCapture(e.pointerId);
+                    }
+                    void stopRecordingAndSend();
+                  }}
+                  onPointerCancel={() => void stopRecordingAndSend()}
+                  onContextMenu={(e) => e.preventDefault()}
+                  className={`relative flex h-14 w-14 touch-none select-none items-center justify-center rounded-full shadow-md transition-all disabled:cursor-not-allowed disabled:opacity-40 ${
                     isRecording
                       ? 'scale-105 bg-rose-600 text-white'
                       : 'bg-indigo-600 text-white hover:bg-indigo-700'
