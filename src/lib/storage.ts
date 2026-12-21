@@ -5,18 +5,28 @@ const APP_LANG_KEY = 'mensetsu_ai_app_lang_v1';
 
 export const DEFAULT_SETTINGS: ApiSettings = {
   geminiApiKey: '',
-  geminiModel: 'gemini-2.5-flash',
+  geminiModel: 'gemini-3.5-flash-lite',
   groqApiKey: '',
   backendUrl: '',
   ttsEngine: 'web-speech',
   sttEngine: 'web-speech',
 };
 
+const DEPRECATED_MODELS = new Set([
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-2.0-flash',
+]);
+
 export function loadSettings(): ApiSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (!raw) return { ...DEFAULT_SETTINGS };
-    return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+    const parsed = { ...DEFAULT_SETTINGS, ...JSON.parse(raw) } as ApiSettings;
+    if (DEPRECATED_MODELS.has(parsed.geminiModel)) {
+      parsed.geminiModel = DEFAULT_SETTINGS.geminiModel;
+    }
+    return parsed;
   } catch {
     return { ...DEFAULT_SETTINGS };
   }

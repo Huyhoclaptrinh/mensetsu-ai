@@ -11,9 +11,9 @@ interface SettingsModalProps {
 }
 
 const PRESET_MODELS = [
-  'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
-  'gemini-2.0-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
 ];
 
 export function SettingsModal({ settings, onSave, onClose, t }: SettingsModalProps) {
@@ -81,7 +81,7 @@ export function SettingsModal({ settings, onSave, onClose, t }: SettingsModalPro
               type="text"
               value={draft.geminiModel}
               onChange={(e) => setDraft({ ...draft, geminiModel: e.target.value })}
-              placeholder="gemini-2.5-flash"
+              placeholder="gemini-3.5-flash-lite"
               className="w-full rounded-xl border border-slate-300 px-3.5 py-2 text-sm focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
             />
           </div>

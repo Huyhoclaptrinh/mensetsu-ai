@@ -7,7 +7,7 @@
 | Thành phần | Giải pháp 0đ | Ghi chú |
 | --- | --- | --- |
 | **Đọc JD từ link** | **Jina Reader** (`https://r.jina.ai/<URL>`) | Tự động bóc tách JD dạng Markdown sạch; tự fallback sang ô dán text nếu web chặn bot. |
-| **Não bộ (LLM)** | **Gemini API Free Tier** (`gemini-2.5-flash` / `gemini-2.5-flash-lite`) | Dùng **Structured Output (JSON Schema)** cho cả 3 giai đoạn: Lập kịch bản, Điều phối từng lượt, và Chấm điểm cuối buổi. |
+| **Não bộ (LLM)** | **Gemini API Free Tier** (`gemini-3.5-flash-lite` / `gemini-3.8-flash`) | Dùng **Structured Output (JSON Schema)** cho cả 3 giai đoạn: Lập kịch bản, Điều phối từng lượt, và Chấm điểm cuối buổi. |
 | **Nghe giọng nói (STT)** | **Web Speech API** (`ja-JP` / `en-US`) + **Groq Whisper** (`whisper-large-v3`) | Push-to-Talk (giữ phím `Space` hoặc nút Micro) có phụ đề realtime. |
 | **Đọc giọng nói (TTS)** | **Web Speech API** (Giai đoạn 1) + **Edge TTS** (Giai đoạn 2) | Hỗ trợ giọng Nhật Neural tự nhiên (`ja-JP-NanamiNeural`, `ja-JP-KeitaNeural`) và chỉnh tốc độ `0.85x – 1.15x`. |
 | **Đa ngôn ngữ tách biệt** | `interview_lang` (`ja-JP`, `en-US`) & `app_lang` (`vi`, `en`, `ja`) | Đổi ngôn ngữ giao diện & ngôn ngữ giải thích lỗi tức thì mà không ảnh hưởng ngôn ngữ phỏng vấn. |
