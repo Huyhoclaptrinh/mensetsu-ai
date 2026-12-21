@@ -71,13 +71,17 @@ export interface ChatMessage {
 
 export interface LanguageCorrection {
   user_said: string;
+  user_said_reading?: string;
   better_version: string;
+  better_version_reading?: string;
   explanation: string;
 }
 
 export interface SampleAnswer {
   question: string;
+  question_reading?: string;
   model_answer: string;
+  model_answer_reading?: string;
   why_it_works: string;
 }
 

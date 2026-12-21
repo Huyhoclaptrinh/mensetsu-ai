@@ -1,49 +1,142 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   Award,
   BookOpen,
+  Check,
   CheckCircle2,
   Download,
   Lightbulb,
   Loader2,
   MessageSquareQuote,
+  Pencil,
   RefreshCw,
   RotateCcw,
   SlidersHorizontal,
   Sparkles,
+  Square,
   TrendingUp,
+  Volume2,
+  X,
 } from 'lucide-react';
 import type {
+  ApiSettings,
   CandidateLevel,
+  InterviewConfig,
   InterviewPlan,
   InterviewReport,
+  LanguageCorrection,
   ReportPreferences,
 } from '../types';
 import type { TranslationStrings } from '../i18n/translations';
+import { speakText, stopSpeaking } from '../lib/speech';
 
 interface ReportScreenProps {
   report: InterviewReport;
   plan: InterviewPlan;
+  config: InterviewConfig;
+  settings: ApiSettings;
   reportPrefs: ReportPreferences;
   isRegenerating: boolean;
   onRegenerateReport: (nextPrefs: ReportPreferences) => void;
+  onReevaluateCorrection: (
+    index: number,
+    original: LanguageCorrection,
+    clarification: string
+  ) => Promise<void>;
   onNewInterview: () => void;
   t: TranslationStrings;
 }
 
 const LEVELS: CandidateLevel[] = ['N5', 'N4', 'N3', 'N2', 'N1'];
+const PLAYBACK_SPEEDS = [0.75, 0.9, 1.0];
 
 export function ReportScreen({
   report,
   plan,
+  config,
+  settings,
   reportPrefs,
   isRegenerating,
   onRegenerateReport,
+  onReevaluateCorrection,
   onNewInterview,
   t,
 }: ReportScreenProps) {
   const [draftLevel, setDraftLevel] = useState<CandidateLevel>(reportPrefs.candidateLevel);
   const [draftGoal, setDraftGoal] = useState(reportPrefs.customGoal);
+
+  // Per-row inline correction state
+  const [editingIdx, setEditingIdx] = useState<number | null>(null);
+  const [clarificationText, setClarificationText] = useState('');
+  const [recheckingIdx, setRecheckingIdx] = useState<number | null>(null);
+
+  // Audio playback state
+  const [playingKey, setPlayingKey] = useState<string | null>(null);
+  const [playbackRate, setPlaybackRate] = useState<number>(0.9);
+  const [selectedText, setSelectedText] = useState('');
+
+  useEffect(() => {
+    return () => stopSpeaking();
+  }, []);
+
+  // Track highlighted text anywhere in the report so users can speak any partial phrase
+  useEffect(() => {
+    const handleSelection = () => {
+      const sel = window.getSelection()?.toString().trim() || '';
+      if (sel.length > 0 && sel.length <= 300) {
+        setSelectedText(sel);
+      } else {
+        setSelectedText('');
+      }
+    };
+
+    document.addEventListener('mouseup', handleSelection);
+    document.addEventListener('keyup', handleSelection);
+    return () => {
+      document.removeEventListener('mouseup', handleSelection);
+      document.removeEventListener('keyup', handleSelection);
+    };
+  }, []);
+
+  const handleToggleSpeak = useCallback(
+    (key: string, text: string) => {
+      if (playingKey === key) {
+        stopSpeaking();
+        setPlayingKey(null);
+        return;
+      }
+      setPlayingKey(key);
+      void speakText({
+        text,
+        lang: config.interviewLang,
+        gender: config.voiceGender,
+        rate: playbackRate,
+        settings,
+        onStart: () => setPlayingKey(key),
+        onEnd: () => setPlayingKey((curr) => (curr === key ? null : curr)),
+      });
+    },
+    [config.interviewLang, config.voiceGender, playbackRate, playingKey, settings]
+  );
+
+  const handleStartEditRow = (idx: number, current: LanguageCorrection) => {
+    setEditingIdx(idx);
+    setClarificationText(current.user_said);
+  };
+
+  const handleSubmitReevaluate = async (idx: number, original: LanguageCorrection) => {
+    const cleaned = clarificationText.trim();
+    if (!cleaned) return;
+    setRecheckingIdx(idx);
+    try {
+      await onReevaluateCorrection(idx, original, cleaned);
+      setEditingIdx(null);
+      setClarificationText('');
+    } finally {
+      setRecheckingIdx(null);
+    }
+  };
+
   const scoreColor =
     report.overall_score >= 80
       ? 'text-emerald-600 border-emerald-200 bg-emerald-50'
@@ -70,7 +163,7 @@ export function ReportScreen({
       `## ${t.correctionsTitle}`,
       ...report.corrections.map(
         (c) =>
-          `- **${t.colUserSaid}:** ${c.user_said}\n  - **${t.colBetterVersion}:** ${c.better_version}\n  - **${t.colExplanation}:** ${c.explanation}`
+          `- **${t.colUserSaid}:** ${c.user_said}${c.user_said_reading ? ` (${c.user_said_reading})` : ''}\n  - **${t.colBetterVersion}:** ${c.better_version}${c.better_version_reading ? ` (${c.better_version_reading})` : ''}\n  - **${t.colExplanation}:** ${c.explanation}`
       ),
       '',
       `## ${t.culturalTipsTitle}`,
@@ -79,7 +172,7 @@ export function ReportScreen({
       `## ${t.sampleAnswersTitle}`,
       ...report.sample_answers.map(
         (sa) =>
-          `### ${sa.question}\n> ${sa.model_answer}\n\n${sa.why_it_works}\n`
+          `### ${sa.question}${sa.question_reading ? `\n*${sa.question_reading}*` : ''}\n> ${sa.model_answer}${sa.model_answer_reading ? `\n> *${sa.model_answer_reading}*` : ''}\n\n${sa.why_it_works}\n`
       ),
       '',
       `## Interview-Ready Phrases (JLPT ${reportPrefs.candidateLevel})`,
@@ -98,15 +191,53 @@ export function ReportScreen({
     URL.revokeObjectURL(url);
   };
 
+  const SpeakButton = ({ id, text, label }: { id: string; text: string; label?: string }) => {
+    const active = playingKey === id;
+    return (
+      <button
+        type="button"
+        onClick={() => handleToggleSpeak(id, text)}
+        title={active ? 'Stop audio' : 'Listen pronunciation'}
+        className={`inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
+          active
+            ? 'border-rose-300 bg-rose-50 text-rose-700'
+            : 'border-indigo-200 bg-indigo-50/70 text-indigo-700 hover:bg-indigo-100'
+        }`}
+      >
+        {active ? <Square className="h-3 w-3 fill-current" /> : <Volume2 className="h-3.5 w-3.5" />}
+        {label && <span>{active ? 'Stop' : label}</span>}
+      </button>
+    );
+  };
+
   return (
-    <div className="mx-auto max-w-4xl space-y-6 px-4 py-8 sm:px-6">
+    <div className="mx-auto max-w-4xl space-y-6 px-4 py-8 pb-20 sm:px-6">
       {/* Header & Actions */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-2xl font-bold tracking-tight text-slate-900">{t.reportTitle}</h2>
           <p className="text-sm text-slate-500">{plan.role_summary}</p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Audio Speed Selector for practice */}
+          <div className="flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2 py-1 text-xs">
+            <Volume2 className="h-3.5 w-3.5 text-indigo-600" />
+            {PLAYBACK_SPEEDS.map((spd) => (
+              <button
+                key={spd}
+                type="button"
+                onClick={() => setPlaybackRate(spd)}
+                className={`rounded-md px-1.5 py-0.5 text-[11px] font-semibold ${
+                  playbackRate === spd
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                {spd}x
+              </button>
+            ))}
+          </div>
+
           <button
             type="button"
             onClick={handleExportMarkdown}
@@ -128,9 +259,14 @@ export function ReportScreen({
 
       {/* Customize & Regenerate Report Panel */}
       <section className="rounded-2xl border border-indigo-200/80 bg-indigo-50/40 p-4 shadow-xs sm:p-5">
-        <div className="mb-3 flex items-center gap-2 text-sm font-semibold text-indigo-950">
-          <SlidersHorizontal className="h-4 w-4 text-indigo-600" />
-          <span>Customize Feedback for Your Level (e.g. N5 Beginner)</span>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm font-semibold text-indigo-950">
+            <SlidersHorizontal className="h-4 w-4 text-indigo-600" />
+            <span>Customize Feedback for Your Level (e.g. N5 Beginner)</span>
+          </div>
+          <span className="text-[11px] text-indigo-700/80">
+            Tip: Highlight any Japanese word/phrase below to hear it spoken out loud!
+          </span>
         </div>
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
           <div className="flex shrink-0 items-center gap-1 rounded-xl border border-indigo-200 bg-white p-1">
@@ -228,12 +364,17 @@ export function ReportScreen({
         </div>
       </section>
 
-      {/* 2. Language & Keigo Corrections Table */}
+      {/* 2. Language & Keigo Corrections Table (with inline misheard fix + readings + audio) */}
       <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs">
-        <h3 className="mb-4 flex items-center gap-2 text-base font-semibold text-slate-900">
-          <Sparkles className="h-5 w-5 text-indigo-600" />
-          {t.correctionsTitle}
-        </h3>
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <h3 className="flex items-center gap-2 text-base font-semibold text-slate-900">
+            <Sparkles className="h-5 w-5 text-indigo-600" />
+            {t.correctionsTitle}
+          </h3>
+          <span className="text-xs text-slate-400">
+            Misheard by mic? Click Edit on any row to re-check just that line.
+          </span>
+        </div>
 
         {report.corrections.length === 0 ? (
           <p className="text-sm text-slate-500">{t.noCorrections}</p>
@@ -248,17 +389,83 @@ export function ReportScreen({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {report.corrections.map((c, idx) => (
-                  <tr key={idx} className="align-top">
-                    <td className="py-3 pr-4 text-rose-700 line-through decoration-rose-300">
-                      {c.user_said}
-                    </td>
-                    <td className="py-3 pr-4 font-medium text-emerald-700">
-                      {c.better_version}
-                    </td>
-                    <td className="py-3 text-slate-600">{c.explanation}</td>
-                  </tr>
-                ))}
+                {report.corrections.map((c, idx) => {
+                  const isEditing = editingIdx === idx;
+                  const isRechecking = recheckingIdx === idx;
+                  return (
+                    <tr key={idx} className="align-top">
+                      <td className="py-3.5 pr-4">
+                        <div className="text-rose-700 line-through decoration-rose-300">
+                          {c.user_said}
+                        </div>
+                        {c.user_said_reading && (
+                          <div className="mt-1 text-[11px] text-slate-500">
+                            {c.user_said_reading}
+                          </div>
+                        )}
+
+                        {!isEditing ? (
+                          <button
+                            type="button"
+                            onClick={() => handleStartEditRow(idx, c)}
+                            className="mt-2 inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:border-indigo-300 hover:text-indigo-700"
+                          >
+                            <Pencil className="h-3 w-3" />
+                            <span>Fix misheard</span>
+                          </button>
+                        ) : (
+                          <div className="mt-2 space-y-1.5 rounded-xl border border-indigo-200 bg-indigo-50/50 p-2.5">
+                            <textarea
+                              rows={2}
+                              value={clarificationText}
+                              onChange={(e) => setClarificationText(e.target.value)}
+                              placeholder="What you actually said/meant (e.g. chuurinjo = bicycle parking lot)..."
+                              className="w-full rounded-lg border border-indigo-200 bg-white p-2 text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
+                            />
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={isRechecking || !clarificationText.trim()}
+                                onClick={() => void handleSubmitReevaluate(idx, c)}
+                                className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                              >
+                                {isRechecking ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <Check className="h-3 w-3" />
+                                )}
+                                <span>{isRechecking ? 'Checking...' : 'Re-check'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isRechecking}
+                                onClick={() => setEditingIdx(null)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-50"
+                              >
+                                <X className="h-3 w-3" />
+                                <span>Cancel</span>
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </td>
+
+                      <td className="py-3.5 pr-4">
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="font-medium text-emerald-700">{c.better_version}</span>
+                          <SpeakButton id={`corr-${idx}`} text={c.better_version} />
+                        </div>
+                        {c.better_version_reading && (
+                          <div className="mt-1 text-[11px] text-slate-500">
+                            {c.better_version_reading}
+                          </div>
+                        )}
+                      </td>
+
+                      <td className="py-3.5 text-slate-600">{c.explanation}</td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -283,7 +490,7 @@ export function ReportScreen({
         </ul>
       </section>
 
-      {/* 4. Model Sample Answers */}
+      {/* 4. Model Sample Answers (with readings + audio) */}
       {report.sample_answers.length > 0 && (
         <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs">
           <h3 className="mb-4 flex items-center gap-2 text-base font-semibold text-slate-900">
@@ -293,11 +500,30 @@ export function ReportScreen({
           <div className="space-y-4">
             {report.sample_answers.map((sa, idx) => (
               <div key={idx} className="rounded-xl border border-slate-200 p-4">
-                <div className="text-xs font-semibold uppercase tracking-wide text-slate-400">
-                  Q{idx + 1}: {sa.question}
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-700">
+                      Q{idx + 1}: {sa.question}
+                    </div>
+                    {sa.question_reading && (
+                      <div className="mt-0.5 text-[11px] text-slate-400">
+                        {sa.question_reading}
+                      </div>
+                    )}
+                  </div>
+                  <SpeakButton id={`sa-q-${idx}`} text={sa.question} />
                 </div>
-                <blockquote className="mt-2 border-l-4 border-indigo-500 bg-indigo-50/50 py-2.5 pl-3.5 pr-3 text-sm font-medium text-slate-900">
-                  {sa.model_answer}
+
+                <blockquote className="mt-2.5 border-l-4 border-indigo-500 bg-indigo-50/50 py-2.5 pl-3.5 pr-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="text-sm font-medium text-slate-900">{sa.model_answer}</span>
+                    <SpeakButton id={`sa-a-${idx}`} text={sa.model_answer} label="Listen" />
+                  </div>
+                  {sa.model_answer_reading && (
+                    <div className="mt-1.5 text-xs text-slate-500">
+                      {sa.model_answer_reading}
+                    </div>
+                  )}
                 </blockquote>
                 <p className="mt-2 text-xs text-slate-600">{sa.why_it_works}</p>
               </div>
@@ -305,7 +531,8 @@ export function ReportScreen({
           </div>
         </section>
       )}
-      {/* 5. Recommended Level-Appropriate Phrases (Cheat Sheet) */}
+
+      {/* 5. Recommended Level-Appropriate Phrases (Cheat Sheet with audio + readings) */}
       {report.recommended_phrases && report.recommended_phrases.length > 0 && (
         <section className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs">
           <div className="mb-4 flex items-center justify-between gap-2">
@@ -320,8 +547,11 @@ export function ReportScreen({
                 key={idx}
                 className="rounded-xl border border-slate-200 bg-slate-50/70 p-4"
               >
-                <div className="text-[11px] font-semibold uppercase tracking-wide text-indigo-600">
-                  {item.situation}
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold uppercase tracking-wide text-indigo-600">
+                    {item.situation}
+                  </span>
+                  <SpeakButton id={`phrase-${idx}`} text={item.phrase} label="Listen" />
                 </div>
                 <div className="mt-1.5 text-sm font-semibold text-slate-900">
                   {item.phrase}
@@ -336,6 +566,26 @@ export function ReportScreen({
             ))}
           </div>
         </section>
+      )}
+
+      {/* Floating Speak-Selected-Text Pill */}
+      {selectedText && (
+        <div className="fixed bottom-5 right-5 z-40 flex items-center gap-2 rounded-2xl border border-indigo-200 bg-white px-3.5 py-2.5 shadow-lg">
+          <span className="max-w-[200px] truncate text-xs font-medium text-slate-700">
+            “{selectedText}”
+          </span>
+          <SpeakButton id="selection-speak" text={selectedText} label="Speak part" />
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedText('');
+              window.getSelection()?.removeAllRanges();
+            }}
+            className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
       )}
     </div>
   );

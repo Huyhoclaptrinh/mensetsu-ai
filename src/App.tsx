@@ -9,6 +9,7 @@ import type {
   InterviewConfig,
   InterviewPlan,
   InterviewReport,
+  LanguageCorrection,
   ReportPreferences,
 } from './types';
 import { TRANSLATIONS } from './i18n/translations';
@@ -17,6 +18,7 @@ import {
   generateInterviewPlan,
   generateInterviewReport,
   generateNextTurn,
+  reevaluateSingleCorrection,
 } from './lib/gemini';
 import {
   applyStateMachineTransition,
@@ -252,6 +254,34 @@ export function App() {
     }
   };
 
+  const handleReevaluateCorrection = async (
+    index: number,
+    original: LanguageCorrection,
+    clarification: string
+  ) => {
+    if (!plan || !report) return;
+    setErrorMsg(null);
+    try {
+      const updated = await reevaluateSingleCorrection({
+        settings,
+        config,
+        appLang,
+        plan,
+        reportPrefs,
+        originalCorrection: original,
+        userClarification: clarification,
+      });
+      setReport((prev) => {
+        if (!prev) return prev;
+        const nextCorrections = [...prev.corrections];
+        nextCorrections[index] = updated;
+        return { ...prev, corrections: nextCorrections };
+      });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to re-check correction');
+    }
+  };
+
   const handleEndEarly = () => {
     stopSpeaking();
     setInterviewState((prev) => ({ ...prev, isEnded: true }));
@@ -329,9 +359,12 @@ export function App() {
         <ReportScreen
           report={report}
           plan={plan}
+          config={config}
+          settings={settings}
           reportPrefs={reportPrefs}
           isRegenerating={isRegeneratingReport}
           onRegenerateReport={(nextPrefs) => void handleRegenerateReport(nextPrefs)}
+          onReevaluateCorrection={handleReevaluateCorrection}
           onNewInterview={handleReset}
           t={t}
         />

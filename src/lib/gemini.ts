@@ -5,6 +5,7 @@ import type {
   InterviewConfig,
   InterviewPlan,
   InterviewReport,
+  LanguageCorrection,
   ReportPreferences,
   TurnControllerResponse,
 } from '../types';
@@ -365,7 +366,8 @@ ${customGoal ? `- Candidate's Custom Request: "${customGoal}" — Prioritize add
 LANGUAGE SEPARATION RULES (STRICTLY ENFORCE):
 - "pass_probability", "summary", "strengths", "improvements", "corrections[].explanation", "cultural_tips", "sample_answers[].why_it_works", "recommended_phrases[].situation", and "recommended_phrases[].usage_tip" MUST be written in ${appLangName}.
 - "corrections[].user_said", "corrections[].better_version", "sample_answers[].question", "sample_answers[].model_answer", and "recommended_phrases[].phrase" MUST be written in ${interviewLangName}.
-- "recommended_phrases[].reading" should provide hiragana/romaji reading (for Japanese) or pronunciation/key-phrase hint (for English).
+- READING / FURIGANA RULE (CRITICAL FOR KANJI LEARNERS):
+  For EVERY Japanese field ("user_said_reading", "better_version_reading", "question_reading", "model_answer_reading", and "recommended_phrases[].reading"), ALWAYS provide BOTH full Hiragana AND Romaji in the format: "<hiragana> / <romaji>" (e.g., "ちゅうりんじょうはありますか？ / Chuurinjo wa arimasu ka?"). For English interviews, provide a short pronunciation/stress hint or leave concise.
 
 EVALUATION AXES:
 1. Overall Score (0-100) & Pass Probability estimate based on JD match, clarity, and communication.
@@ -405,10 +407,18 @@ Return the complete evaluation report as structured JSON.`;
           type: 'OBJECT',
           properties: {
             user_said: { type: 'STRING' },
+            user_said_reading: { type: 'STRING' },
             better_version: { type: 'STRING' },
+            better_version_reading: { type: 'STRING' },
             explanation: { type: 'STRING' },
           },
-          required: ['user_said', 'better_version', 'explanation'],
+          required: [
+            'user_said',
+            'user_said_reading',
+            'better_version',
+            'better_version_reading',
+            'explanation',
+          ],
         },
       },
       cultural_tips: { type: 'ARRAY', items: { type: 'STRING' } },
@@ -418,10 +428,18 @@ Return the complete evaluation report as structured JSON.`;
           type: 'OBJECT',
           properties: {
             question: { type: 'STRING' },
+            question_reading: { type: 'STRING' },
             model_answer: { type: 'STRING' },
+            model_answer_reading: { type: 'STRING' },
             why_it_works: { type: 'STRING' },
           },
-          required: ['question', 'model_answer', 'why_it_works'],
+          required: [
+            'question',
+            'question_reading',
+            'model_answer',
+            'model_answer_reading',
+            'why_it_works',
+          ],
         },
       },
       recommended_phrases: {
@@ -452,4 +470,71 @@ Return the complete evaluation report as structured JSON.`;
   };
 
   return callGeminiStructured<InterviewReport>(settings, systemInstruction, userPrompt, schema, 0.4);
+}
+
+/**
+ * Re-evaluate a single language correction row when STT misheard the candidate
+ * (e.g. candidate actually said 駐輪場 / chuurinjo instead of 通勤所).
+ */
+export async function reevaluateSingleCorrection(params: {
+  settings: ApiSettings;
+  config: InterviewConfig;
+  appLang: AppLang;
+  plan: InterviewPlan;
+  reportPrefs: ReportPreferences;
+  originalCorrection: LanguageCorrection;
+  userClarification: string;
+}): Promise<LanguageCorrection> {
+  const {
+    settings,
+    config,
+    appLang,
+    plan,
+    reportPrefs,
+    originalCorrection,
+    userClarification,
+  } = params;
+
+  const interviewLangName = INTERVIEW_LANG_NAME[config.interviewLang] || config.interviewLang;
+  const appLangName = APP_LANG_NAME[appLang];
+  const candidateLevel = reportPrefs.candidateLevel || 'N3';
+
+  const systemInstruction = `You are a Japanese interview language coach.
+The speech-to-text system misheard one of the candidate's sentences during their interview, so the previous correction was based on the wrong words.
+Re-evaluate ONLY this single item using the candidate's clarification of what they actually said or meant.
+
+RULES:
+- "user_said" and "better_version" MUST be in ${interviewLangName} (adapt "better_version" to JLPT ${candidateLevel} level for this ${config.interviewType} interview).
+- "user_said_reading" and "better_version_reading" MUST include BOTH Hiragana and Romaji in format "<hiragana> / <romaji>" (for Japanese).
+- "explanation" MUST be in ${appLangName}, acknowledging what they actually meant and explaining the best natural way to say it at JLPT ${candidateLevel}.`;
+
+  const userPrompt = `Role Summary: ${plan.role_summary}
+Candidate Level: JLPT ${candidateLevel}
+${reportPrefs.customGoal ? `Custom Goal: ${reportPrefs.customGoal}\n` : ''}
+Previous (misheard) transcript: ${originalCorrection.user_said}
+Previous suggestion: ${originalCorrection.better_version}
+Candidate's clarification of what they actually said / meant:
+"${userClarification}"
+
+Return the corrected single item as JSON.`;
+
+  const schema: GeminiSchema = {
+    type: 'OBJECT',
+    properties: {
+      user_said: { type: 'STRING' },
+      user_said_reading: { type: 'STRING' },
+      better_version: { type: 'STRING' },
+      better_version_reading: { type: 'STRING' },
+      explanation: { type: 'STRING' },
+    },
+    required: [
+      'user_said',
+      'user_said_reading',
+      'better_version',
+      'better_version_reading',
+      'explanation',
+    ],
+  };
+
+  return callGeminiStructured<LanguageCorrection>(settings, systemInstruction, userPrompt, schema, 0.35);
 }
