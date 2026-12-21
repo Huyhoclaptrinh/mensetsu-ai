@@ -1,4 +1,5 @@
 import type { ApiSettings, InterviewLang, VoiceGender } from '../types';
+import { fetchGeminiWithFallback } from './gemini';
 
 /**
  * Edge TTS Voice IDs (Phase 2 backend)
@@ -204,45 +205,31 @@ export async function transcribeWithGeminiAudio(params: {
   const base64Audio = await blobToBase64(audioBlob);
   const mimeType = audioBlob.type ? audioBlob.type.split(';')[0] : 'audio/webm';
   const model = settings.geminiModel.trim() || 'gemini-3.5-flash-lite';
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
   const prompt =
     lang === 'ja-JP'
       ? 'Transcribe the spoken audio strictly in Japanese (日本語). The speaker is practicing a Japanese job interview and may have a non-native (e.g., Vietnamese) accent. NEVER output Vietnamese or translate; transcribe only what the speaker said in Japanese. Return plain text only, with no commentary.'
       : 'Transcribe the spoken audio strictly in English. Return plain text only, with no commentary.';
 
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            { text: prompt },
-            {
-              inlineData: {
-                mimeType,
-                data: base64Audio,
-              },
+  const data = await fetchGeminiWithFallback(apiKey, model, {
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          { text: prompt },
+          {
+            inlineData: {
+              mimeType,
+              data: base64Audio,
             },
-          ],
-        },
-      ],
-      generationConfig: {
-        temperature: 0,
+          },
+        ],
       },
-    }),
+    ],
+    generationConfig: {
+      temperature: 0,
+    },
   });
-
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(`Gemini Audio STT error (${res.status}): ${errText.slice(0, 200)}`);
-  }
-
-  const data = (await res.json()) as {
-    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-  };
 
   return (data.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
 }

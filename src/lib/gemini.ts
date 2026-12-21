@@ -39,6 +39,78 @@ interface GeminiSchema {
   enum?: string[];
 }
 
+const FALLBACK_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.6-flash',
+  'gemini-3.8-flash',
+];
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Calls Gemini generateContent with automatic retry on transient 503/429 spikes
+ * and automatic fallback across Gemini 3 Flash models when one model is overloaded.
+ */
+export async function fetchGeminiWithFallback(
+  apiKey: string,
+  primaryModel: string,
+  payload: Record<string, unknown>
+): Promise<{
+  candidates?: Array<{
+    content?: { parts?: Array<{ text?: string }> };
+  }>;
+}> {
+  const modelsToTry = Array.from(
+    new Set([primaryModel.trim() || 'gemini-3.5-flash-lite', ...FALLBACK_MODELS])
+  );
+
+  let lastError = 'Gemini API request failed.';
+
+  for (const model of modelsToTry) {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+
+      if (response.ok) {
+        return (await response.json()) as {
+          candidates?: Array<{
+            content?: { parts?: Array<{ text?: string }> };
+          }>;
+        };
+      }
+
+      const errText = await response.text().catch(() => '');
+      lastError = `Gemini API error (${response.status} on ${model}): ${errText.slice(0, 260)}`;
+
+      // Immediately fail on auth / bad request errors
+      if (response.status === 400 || response.status === 401 || response.status === 403) {
+        throw new Error(lastError);
+      }
+
+      // If model is not found (404), skip directly to next fallback model
+      if (response.status === 404) {
+        break;
+      }
+
+      // Retryable spike (503 UNAVAILABLE, 429 RESOURCE_EXHAUSTED, 500)
+      if (attempt === 0 && (response.status === 503 || response.status === 429 || response.status >= 500)) {
+        await sleep(1100);
+        continue;
+      }
+      break;
+    }
+  }
+
+  throw new Error(lastError);
+}
+
 async function callGeminiStructured<T>(
   settings: ApiSettings,
   systemInstruction: string,
@@ -51,13 +123,10 @@ async function callGeminiStructured<T>(
     throw new Error('Gemini API key is missing.');
   }
 
-  const model = settings.geminiModel.trim() || 'gemini-3.5-flash-lite';
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
+  const data = await fetchGeminiWithFallback(
+    apiKey,
+    settings.geminiModel || 'gemini-3.5-flash-lite',
+    {
       systemInstruction: {
         parts: [{ text: systemInstruction }],
       },
@@ -72,19 +141,8 @@ async function callGeminiStructured<T>(
         responseMimeType: 'application/json',
         responseSchema,
       },
-    }),
-  });
-
-  if (!response.ok) {
-    const errText = await response.text().catch(() => '');
-    throw new Error(`Gemini API error (${response.status}): ${errText.slice(0, 300)}`);
-  }
-
-  const data = (await response.json()) as {
-    candidates?: Array<{
-      content?: { parts?: Array<{ text?: string }> };
-    }>;
-  };
+    }
+  );
 
   const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
   if (!text) {
