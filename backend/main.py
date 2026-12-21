@@ -63,6 +63,7 @@ async def synthesize_speech(payload: TtsRequest):
 async def transcribe_speech(
     file: UploadFile = File(...),
     language: str = Form("ja"),
+    prompt: str = Form(""),
 ):
     """Transcribe candidate audio using Groq Whisper (whisper-large-v3) free tier."""
     groq_api_key = os.getenv("GROQ_API_KEY", "").strip()
@@ -76,11 +77,19 @@ async def transcribe_speech(
     if not audio_bytes:
         raise HTTPException(status_code=400, detail="Empty audio file")
 
+    form_data = {
+        "model": "whisper-large-v3",
+        "language": language,
+        "temperature": "0",
+    }
+    if prompt.strip():
+        form_data["prompt"] = prompt.strip()
+
     async with httpx.AsyncClient(timeout=30.0) as client:
         resp = await client.post(
             "https://api.groq.com/openai/v1/audio/transcriptions",
             headers={"Authorization": f"Bearer {groq_api_key}"},
-            data={"model": "whisper-large-v3", "language": language},
+            data=form_data,
             files={
                 "file": (
                     file.filename or "audio.webm",

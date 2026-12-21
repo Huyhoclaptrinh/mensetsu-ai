@@ -120,6 +120,7 @@ export function SettingsModal({ settings, onSave, onClose, t }: SettingsModalPro
                 className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
               >
                 <option value="web-speech">Web Speech API (Realtime)</option>
+                <option value="gemini-audio">Gemini Audio (Chống nhảy tiếng Việt)</option>
                 <option value="groq-whisper">Groq Whisper (whisper-large-v3)</option>
               </select>
             </div>

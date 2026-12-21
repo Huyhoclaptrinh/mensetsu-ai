@@ -20,8 +20,11 @@ import type {
 import type { TranslationStrings } from '../i18n/translations';
 import { MAX_INTERVIEW_TURNS, type InterviewState } from '../lib/stateMachine';
 import {
+  containsVietnameseDiacritics,
   isWebSpeechSttSupported,
+  pickBestTranscriptAlternative,
   stopSpeaking,
+  transcribeWithGeminiAudio,
   transcribeWithGroq,
 } from '../lib/speech';
 
@@ -45,6 +48,7 @@ interface SpeechRecognitionInstance {
   lang: string;
   continuous: boolean;
   interimResults: boolean;
+  maxAlternatives: number;
   onresult: ((event: SpeechRecognitionEventLike) => void) | null;
   onerror: ((event: { error: string }) => void) | null;
   onend: (() => void) | null;
@@ -58,6 +62,7 @@ interface SpeechRecognitionEventLike {
     length: number;
     [index: number]: {
       isFinal: boolean;
+      length: number;
       [altIndex: number]: { transcript: string };
     };
   };
@@ -96,6 +101,16 @@ export function InterviewScreen({
   const speechSupported = isWebSpeechSttSupported();
   const canSpeak = !state.isEnded && !isThinking && !isTranscribing;
 
+  // Sync <html lang="..."> with interviewLang so macOS/Safari/Chrome Web Speech API
+  // does not fall back to the page's default Vietnamese locale (<html lang="vi">).
+  useEffect(() => {
+    const prevLang = document.documentElement.lang;
+    document.documentElement.lang = config.interviewLang;
+    return () => {
+      document.documentElement.lang = prevLang || 'vi';
+    };
+  }, [config.interviewLang]);
+
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, isThinking, liveTranscript]);
@@ -108,8 +123,8 @@ export function InterviewScreen({
     finalTranscriptRef.current = '';
     interimTranscriptRef.current = '';
 
-    // Groq Whisper mode via MediaRecorder
-    if (settings.sttEngine === 'groq-whisper') {
+    // Audio-recording STT modes (Gemini Audio or Groq Whisper) via MediaRecorder
+    if (settings.sttEngine === 'gemini-audio' || settings.sttEngine === 'groq-whisper') {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
         const recorder = new MediaRecorder(stream);
@@ -155,16 +170,28 @@ export function InterviewScreen({
       recognition.lang = config.interviewLang;
       recognition.continuous = true;
       recognition.interimResults = true;
+      recognition.maxAlternatives = 5;
 
       recognition.onresult = (event) => {
         let finalStr = '';
         let interimStr = '';
         for (let i = 0; i < event.results.length; i++) {
           const result = event.results[i];
+          const alternatives: Array<{ transcript: string }> = [];
+          const altLen = typeof result.length === 'number' ? result.length : 1;
+          for (let j = 0; j < altLen; j++) {
+            if (result[j]?.transcript) {
+              alternatives.push(result[j]);
+            }
+          }
+          const bestTranscript = pickBestTranscriptAlternative(
+            alternatives,
+            config.interviewLang
+          );
           if (result.isFinal) {
-            finalStr += result[0].transcript;
+            finalStr += bestTranscript;
           } else {
-            interimStr += result[0].transcript;
+            interimStr += bestTranscript;
           }
         }
         finalTranscriptRef.current = finalStr;
@@ -192,10 +219,14 @@ export function InterviewScreen({
     isRecordingRef.current = false;
     setIsRecording(false);
 
-    // Groq Whisper mode
-    if (settings.sttEngine === 'groq-whisper' && mediaRecorderRef.current) {
+    // Audio-recording STT modes (Gemini Audio or Groq Whisper)
+    if (
+      (settings.sttEngine === 'gemini-audio' || settings.sttEngine === 'groq-whisper') &&
+      mediaRecorderRef.current
+    ) {
       const recorder = mediaRecorderRef.current;
       mediaRecorderRef.current = null;
+      const mimeType = recorder.mimeType || 'audio/webm';
 
       await new Promise<void>((resolve) => {
         recorder.onstop = () => resolve();
@@ -203,21 +234,28 @@ export function InterviewScreen({
       });
 
       recorder.stream.getTracks().forEach((track) => track.stop());
-      const blob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
+      const blob = new Blob(audioChunksRef.current, { type: mimeType });
       if (blob.size < 500) return;
 
       setIsTranscribing(true);
       try {
-        const text = await transcribeWithGroq({
-          audioBlob: blob,
-          lang: config.interviewLang,
-          settings,
-        });
+        const text =
+          settings.sttEngine === 'gemini-audio'
+            ? await transcribeWithGeminiAudio({
+                audioBlob: blob,
+                lang: config.interviewLang,
+                settings,
+              })
+            : await transcribeWithGroq({
+                audioBlob: blob,
+                lang: config.interviewLang,
+                settings,
+              });
         if (text) {
           onSendAnswer(text);
         }
       } catch (err) {
-        setSttError(err instanceof Error ? err.message : 'Whisper transcription failed');
+        setSttError(err instanceof Error ? err.message : 'Audio transcription failed');
       } finally {
         setIsTranscribing(false);
       }
@@ -239,9 +277,19 @@ export function InterviewScreen({
     setTimeout(() => {
       const combined = (finalTranscriptRef.current + ' ' + interimTranscriptRef.current).trim();
       setLiveTranscript('');
-      if (combined) {
-        onSendAnswer(combined);
+      if (!combined) return;
+
+      // Guardrail: if browser Web Speech API drifted into Vietnamese during a Japanese interview,
+      // don't auto-send garbled text — let the user edit or switch STT to Gemini Audio.
+      if (config.interviewLang === 'ja-JP' && containsVietnameseDiacritics(combined)) {
+        setTypedAnswer(combined);
+        setSttError(
+          'Browser Web Speech API drifted into Vietnamese. You can edit the text below before sending, or switch STT Engine to "Gemini Audio" in API Settings for strict Japanese transcription.'
+        );
+        return;
       }
+
+      onSendAnswer(combined);
     }, 280);
   }, [config.interviewLang, onSendAnswer, settings]);
 

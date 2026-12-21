@@ -130,8 +130,126 @@ export async function speakText(params: {
   });
 }
 
+const VIETNAMESE_DIACRITIC_REGEX =
+  /[ăâđêôơưàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵ]/i;
+
+const JAPANESE_CHAR_REGEX = /[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FAF]/g;
+
+export function containsVietnameseDiacritics(text: string): boolean {
+  return VIETNAMESE_DIACRITIC_REGEX.test(text);
+}
+
+/**
+ * Given multiple Web Speech API alternatives for a Japanese interview,
+ * prefer the hypothesis with the most Japanese characters and zero Vietnamese diacritics.
+ */
+export function pickBestTranscriptAlternative(
+  alternatives: Array<{ transcript: string }>,
+  lang: InterviewLang
+): string {
+  if (!alternatives.length) return '';
+  if (lang !== 'ja-JP' || alternatives.length === 1) {
+    return alternatives[0].transcript;
+  }
+
+  let best = alternatives[0].transcript;
+  let bestScore = -Infinity;
+
+  for (const alt of alternatives) {
+    const t = alt.transcript;
+    const jpCount = (t.match(JAPANESE_CHAR_REGEX) || []).length;
+    const hasVi = containsVietnameseDiacritics(t);
+    const score = jpCount * 3 - (hasVi ? 50 : 0);
+    if (score > bestScore) {
+      bestScore = score;
+      best = t;
+    }
+  }
+
+  return best;
+}
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const result = reader.result;
+      if (typeof result !== 'string') {
+        reject(new Error('Failed to encode audio'));
+        return;
+      }
+      const commaIdx = result.indexOf(',');
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('Failed to read audio blob'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+/**
+ * Transcribe candidate audio using Gemini Native Audio (0đ, uses the existing Gemini API key).
+ * Prevents browser/OS locale drift (e.g., macOS/Chrome switching from Japanese to Vietnamese).
+ */
+export async function transcribeWithGeminiAudio(params: {
+  audioBlob: Blob;
+  lang: InterviewLang;
+  settings: ApiSettings;
+}): Promise<string> {
+  const { audioBlob, lang, settings } = params;
+  const apiKey = settings.geminiApiKey.trim();
+  if (!apiKey) {
+    throw new Error('Gemini API key is required for Gemini Audio STT.');
+  }
+
+  const base64Audio = await blobToBase64(audioBlob);
+  const mimeType = audioBlob.type ? audioBlob.type.split(';')[0] : 'audio/webm';
+  const model = settings.geminiModel.trim() || 'gemini-3.5-flash-lite';
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+  const prompt =
+    lang === 'ja-JP'
+      ? 'Transcribe the spoken audio strictly in Japanese (日本語). The speaker is practicing a Japanese job interview and may have a non-native (e.g., Vietnamese) accent. NEVER output Vietnamese or translate; transcribe only what the speaker said in Japanese. Return plain text only, with no commentary.'
+      : 'Transcribe the spoken audio strictly in English. Return plain text only, with no commentary.';
+
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            { text: prompt },
+            {
+              inlineData: {
+                mimeType,
+                data: base64Audio,
+              },
+            },
+          ],
+        },
+      ],
+      generationConfig: {
+        temperature: 0,
+      },
+    }),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Gemini Audio STT error (${res.status}): ${errText.slice(0, 200)}`);
+  }
+
+  const data = (await res.json()) as {
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+  };
+
+  return (data.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+}
+
 /**
  * Transcribe an audio Blob using Groq Whisper (whisper-large-v3) either via Phase 2 backend or direct Groq API.
+ * Uses temperature=0 and a target-language prompt to prevent cross-lingual hallucinations (e.g. ja -> vi).
  */
 export async function transcribeWithGroq(params: {
   audioBlob: Blob;
@@ -140,10 +258,15 @@ export async function transcribeWithGroq(params: {
 }): Promise<string> {
   const { audioBlob, lang, settings } = params;
   const isoLang = lang.split('-')[0]; // 'ja' or 'en'
+  const contextPrompt =
+    lang === 'ja-JP'
+      ? 'これは日本の採用面接の会話です。日本語のみで正確に文字起こししてください。'
+      : 'This is a job interview conversation in English.';
 
   const formData = new FormData();
   formData.append('file', audioBlob, 'answer.webm');
   formData.append('language', isoLang);
+  formData.append('prompt', contextPrompt);
 
   // Route through backend if configured
   if (settings.backendUrl.trim()) {
@@ -165,6 +288,7 @@ export async function transcribeWithGroq(params: {
   }
 
   formData.append('model', 'whisper-large-v3');
+  formData.append('temperature', '0');
   const res = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
     method: 'POST',
     headers: {

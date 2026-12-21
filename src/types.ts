@@ -6,7 +6,7 @@ export type LanguageLevel = 'N4-N3' | 'N2-N1' | 'keigo';
 export type InterviewerPersona = 'friendly' | 'strict' | 'probing';
 export type VoiceGender = 'female' | 'male';
 export type TtsEngine = 'web-speech' | 'edge-tts';
-export type SttEngine = 'web-speech' | 'groq-whisper';
+export type SttEngine = 'web-speech' | 'gemini-audio' | 'groq-whisper';
 
 export interface ApiSettings {
   geminiApiKey: string;
