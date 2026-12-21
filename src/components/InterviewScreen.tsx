@@ -84,23 +84,183 @@ export function InterviewScreen({
   t,
 }: InterviewScreenProps) {
   const [showSubtitles, setShowSubtitles] = useState(true);
+  const [autoSend, setAutoSend] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [audioLevel, setAudioLevel] = useState(0);
   const [liveTranscript, setLiveTranscript] = useState('');
   const [typedAnswer, setTypedAnswer] = useState('');
   const [sttError, setSttError] = useState<string | null>(null);
 
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
+  const accumulatedFinalRef = useRef('');
   const finalTranscriptRef = useRef('');
   const interimTranscriptRef = useRef('');
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const rafRef = useRef<number | null>(null);
+  const timerRef = useRef<number | null>(null);
   const isRecordingRef = useRef(false);
   const isHoldingRef = useRef(false);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
 
   const speechSupported = isWebSpeechSttSupported();
   const canSpeak = !state.isEnded && !isThinking && !isTranscribing;
+
+  const stopMeterAndTimer = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      void audioCtxRef.current.close().catch(() => {});
+      audioCtxRef.current = null;
+    }
+    setAudioLevel(0);
+    setRecordingSeconds(0);
+  }, []);
+
+  const stopSpeechRecognition = useCallback(() => {
+    const rec = recognitionRef.current;
+    recognitionRef.current = null;
+    if (rec) {
+      rec.onend = null;
+      try {
+        rec.stop();
+      } catch {
+        // ignore
+      }
+    }
+  }, []);
+
+  const startLiveSpeechPreview = useCallback(() => {
+    const SpeechRecognitionCtor =
+      (
+        window as unknown as {
+          SpeechRecognition?: new () => SpeechRecognitionInstance;
+          webkitSpeechRecognition?: new () => SpeechRecognitionInstance;
+        }
+      ).SpeechRecognition ||
+      (
+        window as unknown as {
+          webkitSpeechRecognition?: new () => SpeechRecognitionInstance;
+        }
+      ).webkitSpeechRecognition;
+
+    if (!SpeechRecognitionCtor) return false;
+
+    const launchInstance = () => {
+      if (!isHoldingRef.current) return;
+      try {
+        const recognition = new SpeechRecognitionCtor();
+        recognition.lang = config.interviewLang;
+        recognition.continuous = true;
+        recognition.interimResults = true;
+        recognition.maxAlternatives = 5;
+
+        recognition.onresult = (event) => {
+          let finalStr = '';
+          let interimStr = '';
+          for (let i = 0; i < event.results.length; i++) {
+            const result = event.results[i];
+            const alternatives: Array<{ transcript: string }> = [];
+            const altLen = typeof result.length === 'number' ? result.length : 1;
+            for (let j = 0; j < altLen; j++) {
+              if (result[j]?.transcript) {
+                alternatives.push(result[j]);
+              }
+            }
+            const bestTranscript = pickBestTranscriptAlternative(
+              alternatives,
+              config.interviewLang
+            );
+            if (result.isFinal) {
+              finalStr += bestTranscript;
+            } else {
+              interimStr += bestTranscript;
+            }
+          }
+          finalTranscriptRef.current = finalStr;
+          interimTranscriptRef.current = interimStr;
+          const combined = (
+            accumulatedFinalRef.current +
+            ' ' +
+            finalStr +
+            interimStr
+          ).trim();
+          setLiveTranscript(combined);
+        };
+
+        recognition.onerror = (event) => {
+          if (event.error !== 'no-speech' && event.error !== 'aborted') {
+            // In Gemini/Groq mode, preview errors should not block audio recording
+            if (settings.sttEngine === 'web-speech') {
+              setSttError(`Speech recognition error: ${event.error}`);
+            }
+          }
+        };
+
+        // Chrome/Safari often end SpeechRecognition on brief pauses even with continuous=true.
+        // Preserve accumulated text and auto-restart if the user is still holding the button!
+        recognition.onend = () => {
+          if (finalTranscriptRef.current) {
+            accumulatedFinalRef.current = (
+              accumulatedFinalRef.current +
+              ' ' +
+              finalTranscriptRef.current
+            ).trim();
+            finalTranscriptRef.current = '';
+            interimTranscriptRef.current = '';
+          }
+          if (isHoldingRef.current) {
+            launchInstance();
+          }
+        };
+
+        recognition.start();
+        recognitionRef.current = recognition;
+      } catch {
+        // ignore restart race
+      }
+    };
+
+    launchInstance();
+    return true;
+  }, [config.interviewLang, settings.sttEngine]);
+
+  const deliverTranscript = useCallback(
+    (text: string, fromWebSpeech: boolean) => {
+      const cleaned = text.trim();
+      if (!cleaned) return;
+
+      // Guardrail: if browser Web Speech API drifted into Vietnamese during a Japanese interview,
+      // never auto-send — put into draft box with warning.
+      if (
+        fromWebSpeech &&
+        config.interviewLang === 'ja-JP' &&
+        containsVietnameseDiacritics(cleaned)
+      ) {
+        setTypedAnswer((prev) => (prev ? `${prev} ${cleaned}` : cleaned));
+        setSttError(
+          'Browser Web Speech API drifted into Vietnamese. Edit below before sending, or switch STT Engine to "Gemini Audio" in API Settings.'
+        );
+        return;
+      }
+
+      if (autoSend) {
+        onSendAnswer(cleaned);
+      } else {
+        setTypedAnswer((prev) => (prev ? `${prev} ${cleaned}` : cleaned));
+      }
+    },
+    [autoSend, config.interviewLang, onSendAnswer]
+  );
 
   // Sync <html lang="..."> with interviewLang so macOS/Safari/Chrome Web Speech API
   // does not fall back to the page's default Vietnamese locale (<html lang="vi">).
@@ -122,20 +282,49 @@ export function InterviewScreen({
     stopSpeaking();
     setSttError(null);
     setLiveTranscript('');
+    accumulatedFinalRef.current = '';
     finalTranscriptRef.current = '';
     interimTranscriptRef.current = '';
+    setRecordingSeconds(0);
+
+    timerRef.current = window.setInterval(() => {
+      setRecordingSeconds((s) => s + 1);
+    }, 1000);
 
     // Audio-recording STT modes (Gemini Audio or Groq Whisper) via MediaRecorder
     if (settings.sttEngine === 'gemini-audio' || settings.sttEngine === 'groq-whisper') {
       setIsRecording(true);
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        // If user already released the button/Spacebar while waiting for mic access, clean up immediately
         if (!isHoldingRef.current) {
           stream.getTracks().forEach((track) => track.stop());
+          stopMeterAndTimer();
           setIsRecording(false);
           return;
         }
+
+        // Start live mic volume meter so user sees audio is actively being captured
+        try {
+          const audioCtx = new AudioContext();
+          const source = audioCtx.createMediaStreamSource(stream);
+          const analyser = audioCtx.createAnalyser();
+          analyser.fftSize = 256;
+          source.connect(analyser);
+          audioCtxRef.current = audioCtx;
+          const dataArray = new Uint8Array(analyser.frequencyBinCount);
+          const updateMeter = () => {
+            if (!isHoldingRef.current) return;
+            analyser.getByteFrequencyData(dataArray);
+            const avg =
+              dataArray.reduce((sum, v) => sum + v, 0) / Math.max(1, dataArray.length);
+            setAudioLevel(Math.min(100, Math.round((avg / 128) * 100)));
+            rafRef.current = requestAnimationFrame(updateMeter);
+          };
+          rafRef.current = requestAnimationFrame(updateMeter);
+        } catch {
+          // ignore if AudioContext unavailable
+        }
+
         const recorder = new MediaRecorder(stream);
         audioChunksRef.current = [];
         recorder.ondataavailable = (e) => {
@@ -144,8 +333,14 @@ export function InterviewScreen({
         recorder.start(250);
         mediaRecorderRef.current = recorder;
         isRecordingRef.current = true;
+
+        // Also run live browser preview while MediaRecorder captures full audio
+        if (speechSupported) {
+          startLiveSpeechPreview();
+        }
       } catch (err) {
         isHoldingRef.current = false;
+        stopMeterAndTimer();
         setIsRecording(false);
         setSttError(err instanceof Error ? err.message : 'Microphone access denied');
       }
@@ -155,82 +350,35 @@ export function InterviewScreen({
     // Default: Web Speech API realtime STT
     if (!speechSupported) {
       isHoldingRef.current = false;
+      stopMeterAndTimer();
       setSttError(t.speechNotSupported);
       return;
     }
 
-    const SpeechRecognitionCtor = (
-      window as unknown as {
-        SpeechRecognition?: new () => SpeechRecognitionInstance;
-        webkitSpeechRecognition?: new () => SpeechRecognitionInstance;
-      }
-    ).SpeechRecognition ||
-      (
-        window as unknown as {
-          webkitSpeechRecognition?: new () => SpeechRecognitionInstance;
-        }
-      ).webkitSpeechRecognition;
-
-    if (!SpeechRecognitionCtor) {
-      isHoldingRef.current = false;
-      setSttError(t.speechNotSupported);
-      return;
-    }
-
-    try {
-      const recognition = new SpeechRecognitionCtor();
-      recognition.lang = config.interviewLang;
-      recognition.continuous = true;
-      recognition.interimResults = true;
-      recognition.maxAlternatives = 5;
-
-      recognition.onresult = (event) => {
-        let finalStr = '';
-        let interimStr = '';
-        for (let i = 0; i < event.results.length; i++) {
-          const result = event.results[i];
-          const alternatives: Array<{ transcript: string }> = [];
-          const altLen = typeof result.length === 'number' ? result.length : 1;
-          for (let j = 0; j < altLen; j++) {
-            if (result[j]?.transcript) {
-              alternatives.push(result[j]);
-            }
-          }
-          const bestTranscript = pickBestTranscriptAlternative(
-            alternatives,
-            config.interviewLang
-          );
-          if (result.isFinal) {
-            finalStr += bestTranscript;
-          } else {
-            interimStr += bestTranscript;
-          }
-        }
-        finalTranscriptRef.current = finalStr;
-        interimTranscriptRef.current = interimStr;
-        setLiveTranscript((finalStr + interimStr).trim());
-      };
-
-      recognition.onerror = (event) => {
-        if (event.error !== 'no-speech' && event.error !== 'aborted') {
-          setSttError(`Speech recognition error: ${event.error}`);
-        }
-      };
-
-      recognition.start();
-      recognitionRef.current = recognition;
+    const started = startLiveSpeechPreview();
+    if (started) {
       isRecordingRef.current = true;
       setIsRecording(true);
-    } catch (err) {
+    } else {
       isHoldingRef.current = false;
-      setIsRecording(false);
-      setSttError(err instanceof Error ? err.message : 'Failed to start microphone');
+      stopMeterAndTimer();
+      setSttError(t.speechNotSupported);
     }
-  }, [canSpeak, config.interviewLang, settings.sttEngine, speechSupported, t.speechNotSupported]);
+  }, [
+    canSpeak,
+    settings.sttEngine,
+    speechSupported,
+    startLiveSpeechPreview,
+    stopMeterAndTimer,
+    t.speechNotSupported,
+  ]);
 
   const stopRecordingAndSend = useCallback(async () => {
     isHoldingRef.current = false;
+    stopMeterAndTimer();
+
     if (!isRecordingRef.current) {
+      stopSpeechRecognition();
       setIsRecording(false);
       return;
     }
@@ -242,6 +390,9 @@ export function InterviewScreen({
       (settings.sttEngine === 'gemini-audio' || settings.sttEngine === 'groq-whisper') &&
       mediaRecorderRef.current
     ) {
+      stopSpeechRecognition();
+      setLiveTranscript('');
+
       const recorder = mediaRecorderRef.current;
       mediaRecorderRef.current = null;
       const mimeType = recorder.mimeType || 'audio/webm';
@@ -277,7 +428,7 @@ export function InterviewScreen({
                 settings,
               });
         if (text) {
-          onSendAnswer(text);
+          deliverTranscript(text, false);
         } else {
           setSttError('No speech detected. Please hold the button and speak clearly.');
         }
@@ -290,35 +441,28 @@ export function InterviewScreen({
     }
 
     // Web Speech API mode
-    const recognition = recognitionRef.current;
-    recognitionRef.current = null;
-    if (recognition) {
-      try {
-        recognition.stop();
-      } catch {
-        // ignore
-      }
-    }
+    stopSpeechRecognition();
 
     // Brief delay so final onresult flushes
     setTimeout(() => {
-      const combined = (finalTranscriptRef.current + ' ' + interimTranscriptRef.current).trim();
+      const combined = (
+        accumulatedFinalRef.current +
+        ' ' +
+        finalTranscriptRef.current +
+        ' ' +
+        interimTranscriptRef.current
+      ).trim();
       setLiveTranscript('');
       if (!combined) return;
-
-      // Guardrail: if browser Web Speech API drifted into Vietnamese during a Japanese interview,
-      // don't auto-send garbled text — let the user edit or switch STT to Gemini Audio.
-      if (config.interviewLang === 'ja-JP' && containsVietnameseDiacritics(combined)) {
-        setTypedAnswer(combined);
-        setSttError(
-          'Browser Web Speech API drifted into Vietnamese. You can edit the text below before sending, or switch STT Engine to "Gemini Audio" in API Settings for strict Japanese transcription.'
-        );
-        return;
-      }
-
-      onSendAnswer(combined);
-    }, 280);
-  }, [config.interviewLang, onSendAnswer, settings]);
+      deliverTranscript(combined, true);
+    }, 320);
+  }, [
+    config.interviewLang,
+    deliverTranscript,
+    settings,
+    stopMeterAndTimer,
+    stopSpeechRecognition,
+  ]);
 
   // Global Push-to-Talk via Spacebar (ignoring inputs/textareas)
   useEffect(() => {
@@ -566,29 +710,64 @@ export function InterviewScreen({
                   )}
                 </button>
               </div>
-              <span className="text-xs font-medium text-slate-500">
-                {isRecording
-                  ? `${t.listeningNow} (${t.releaseToSend})`
-                  : isThinking
-                    ? t.aiThinking
-                    : t.holdSpaceToSpeak}
-              </span>
+              <div className="flex flex-wrap items-center justify-center gap-3 text-xs font-medium text-slate-500">
+                {isRecording ? (
+                  <div className="flex items-center gap-2 text-rose-600">
+                    <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-rose-600" />
+                    <span>
+                      {t.listeningNow}{' '}
+                      {String(Math.floor(recordingSeconds / 60)).padStart(2, '0')}:
+                      {String(recordingSeconds % 60).padStart(2, '0')}
+                    </span>
+                    {audioLevel > 0 && (
+                      <div className="h-2 w-16 overflow-hidden rounded-full bg-rose-100">
+                        <div
+                          className="h-full bg-rose-500 transition-all duration-75"
+                          style={{ width: `${Math.max(10, audioLevel)}%` }}
+                        />
+                      </div>
+                    )}
+                  </div>
+                ) : isTranscribing ? (
+                  <span className="text-indigo-600">Transcribing your speech...</span>
+                ) : isThinking ? (
+                  <span>{t.aiThinking}</span>
+                ) : (
+                  <span>{t.holdSpaceToSpeak}</span>
+                )}
+
+                <label className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] text-slate-600">
+                  <input
+                    type="checkbox"
+                    checked={autoSend}
+                    onChange={(e) => setAutoSend(e.target.checked)}
+                    className="accent-indigo-600"
+                  />
+                  Auto-send
+                </label>
+              </div>
             </div>
 
-            {/* Text Fallback Input */}
-            <form onSubmit={handleTextSubmit} className="flex gap-2">
-              <input
-                type="text"
+            {/* Editable Draft / Text Fallback Box */}
+            <form onSubmit={handleTextSubmit} className="flex items-end gap-2">
+              <textarea
+                rows={2}
                 value={typedAnswer}
                 onChange={(e) => setTypedAnswer(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    handleTextSubmit(e);
+                  }
+                }}
                 disabled={!canSpeak}
                 placeholder={t.textFallbackPlaceholder}
-                className="flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm focus:border-indigo-500 focus:bg-white focus:outline-none disabled:opacity-50"
+                className="flex-1 resize-none rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm leading-relaxed focus:border-indigo-500 focus:bg-white focus:outline-none disabled:opacity-50"
               />
               <button
                 type="submit"
                 disabled={!canSpeak || !typedAnswer.trim()}
-                className="flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-40"
+                className="flex h-10 items-center gap-1.5 rounded-xl bg-slate-900 px-4 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-40"
               >
                 <Send className="h-3.5 w-3.5" />
                 <span>{t.sendAnswer}</span>
