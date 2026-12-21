@@ -265,6 +265,7 @@ export function SetupScreen({
               }
               className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
             >
+              <option value="N5">N5 (Beginner — Very simple & slow)</option>
               <option value="N4-N3">{t.levelN4N3}</option>
               <option value="N2-N1">{t.levelN2N1}</option>
               <option value="keigo">{t.levelKeigo}</option>

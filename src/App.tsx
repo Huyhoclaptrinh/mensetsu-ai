@@ -4,10 +4,12 @@ import type {
   ApiSettings,
   AppLang,
   AppScreen,
+  CandidateLevel,
   ChatMessage,
   InterviewConfig,
   InterviewPlan,
   InterviewReport,
+  ReportPreferences,
 } from './types';
 import { TRANSLATIONS } from './i18n/translations';
 import { loadAppLang, loadSettings, saveAppLang, saveSettings } from './lib/storage';
@@ -55,6 +57,11 @@ export function App() {
   );
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [report, setReport] = useState<InterviewReport | null>(null);
+  const [reportPrefs, setReportPrefs] = useState<ReportPreferences>({
+    candidateLevel: 'N3',
+    customGoal: '',
+  });
+  const [isRegeneratingReport, setIsRegeneratingReport] = useState(false);
 
   const [isThinking, setIsThinking] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
@@ -139,7 +146,7 @@ export function App() {
       setIsThinking(true);
 
       try {
-        const { nextTurnCount, forceNextStage, forceEnd } = getTurnConstraints(
+        const { nextTurnCount, forceNextStage, forceEnd, inReverseStage } = getTurnConstraints(
           interviewState,
           plan
         );
@@ -156,6 +163,7 @@ export function App() {
           maxTurns: MAX_INTERVIEW_TURNS,
           forceNextStage,
           forceEnd,
+          inReverseStage,
         });
 
         const { nextState, effectiveAction } = applyStateMachineTransition(
@@ -196,6 +204,14 @@ export function App() {
     setErrorMsg(null);
     setScreen('evaluating');
 
+    const defaultLevel: CandidateLevel =
+      config.level === 'N5' ? 'N5' : config.level === 'N4-N3' ? 'N4' : 'N2';
+    const initialPrefs: ReportPreferences = {
+      candidateLevel: reportPrefs.customGoal ? reportPrefs.candidateLevel : defaultLevel,
+      customGoal: reportPrefs.customGoal,
+    };
+    setReportPrefs(initialPrefs);
+
     try {
       const generatedReport = await generateInterviewReport({
         settings,
@@ -203,12 +219,36 @@ export function App() {
         appLang,
         plan,
         history: messages,
+        reportPrefs: initialPrefs,
       });
       setReport(generatedReport);
       setScreen('report');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to generate evaluation report');
       setScreen('interview');
+    }
+  };
+
+  const handleRegenerateReport = async (nextPrefs: ReportPreferences) => {
+    if (!plan) return;
+    setReportPrefs(nextPrefs);
+    setIsRegeneratingReport(true);
+    setErrorMsg(null);
+
+    try {
+      const generatedReport = await generateInterviewReport({
+        settings,
+        config,
+        appLang,
+        plan,
+        history: messages,
+        reportPrefs: nextPrefs,
+      });
+      setReport(generatedReport);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to regenerate evaluation report');
+    } finally {
+      setIsRegeneratingReport(false);
     }
   };
 
@@ -289,6 +329,9 @@ export function App() {
         <ReportScreen
           report={report}
           plan={plan}
+          reportPrefs={reportPrefs}
+          isRegenerating={isRegeneratingReport}
+          onRegenerateReport={(nextPrefs) => void handleRegenerateReport(nextPrefs)}
           onNewInterview={handleReset}
           t={t}
         />

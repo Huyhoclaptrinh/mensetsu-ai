@@ -1,7 +1,8 @@
 import type { InterviewPlan, TurnAction, TurnControllerResponse } from '../types';
 
 export const MAX_FOLLOW_UPS_PER_STAGE = 2;
-export const MAX_INTERVIEW_TURNS = 12;
+export const MAX_REVERSE_QUESTIONS = 5;
+export const MAX_INTERVIEW_TURNS = 16;
 
 export interface InterviewState {
   currentStageIndex: number;
@@ -19,25 +20,40 @@ export function createInitialInterviewState(): InterviewState {
   };
 }
 
+export function isReverseQuestionStage(plan: InterviewPlan, stageIndex: number): boolean {
+  const stage = plan.stages[stageIndex];
+  if (!stage) return false;
+  const idLower = stage.id.toLowerCase();
+  return (
+    idLower.includes('reverse') ||
+    idLower.includes('gyaku') ||
+    stage.title.includes('逆質問')
+  );
+}
+
 /**
  * Checks whether hard constraints should be injected into the prompt BEFORE calling the LLM.
  */
 export function getTurnConstraints(state: InterviewState, plan: InterviewPlan) {
   const nextTurnCount = state.turnCount + 1;
   const lastStageIdx = Math.max(0, plan.stages.length - 1);
+  const inReverseStage = isReverseQuestionStage(plan, state.currentStageIndex);
+  const maxFollowUps = inReverseStage ? MAX_REVERSE_QUESTIONS : MAX_FOLLOW_UPS_PER_STAGE;
+
   const forceEnd = nextTurnCount >= MAX_INTERVIEW_TURNS || state.currentStageIndex >= lastStageIdx;
-  const forceNextStage = !forceEnd && state.followUpCount >= MAX_FOLLOW_UPS_PER_STAGE;
+  const forceNextStage = !forceEnd && state.followUpCount >= maxFollowUps;
 
   return {
     nextTurnCount,
     forceNextStage,
     forceEnd,
+    inReverseStage,
   };
 }
 
 /**
  * Hard-coded State Machine guardrails applied AFTER receiving the LLM's TurnControllerResponse.
- * Prevents infinite follow-up loops and guarantees the interview cleanly terminates.
+ * Prevents infinite follow-up loops while allowing multiple candidate questions during reverse_question.
  */
 export function applyStateMachineTransition(
   state: InterviewState,
@@ -46,6 +62,8 @@ export function applyStateMachineTransition(
 ): { nextState: InterviewState; effectiveAction: TurnAction } {
   const lastStageIdx = Math.max(0, plan.stages.length - 1);
   const nextTurnCount = state.turnCount + 1;
+  const inReverseStage = isReverseQuestionStage(plan, state.currentStageIndex);
+  const maxFollowUps = inReverseStage ? MAX_REVERSE_QUESTIONS : MAX_FOLLOW_UPS_PER_STAGE;
 
   // Hard cap: max turns reached or LLM explicitly ends interview
   if (llmResponse.action === 'end_interview' || nextTurnCount >= MAX_INTERVIEW_TURNS) {
@@ -62,7 +80,7 @@ export function applyStateMachineTransition(
 
   // Hard cap: max follow-ups per stage reached -> force move to next stage
   if (llmResponse.action === 'follow_up') {
-    if (state.followUpCount >= MAX_FOLLOW_UPS_PER_STAGE) {
+    if (state.followUpCount >= maxFollowUps) {
       const forcedNextIdx = Math.min(state.currentStageIndex + 1, lastStageIdx);
       const reachedEnd = forcedNextIdx >= lastStageIdx && state.currentStageIndex >= lastStageIdx;
       return {

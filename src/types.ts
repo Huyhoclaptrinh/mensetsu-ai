@@ -2,7 +2,13 @@ export type AppLang = 'vi' | 'en' | 'ja';
 export type InterviewLang = 'ja-JP' | 'en-US';
 
 export type InterviewType = 'baito' | 'shukatsu' | 'tech' | 'free';
-export type LanguageLevel = 'N4-N3' | 'N2-N1' | 'keigo';
+export type LanguageLevel = 'N5' | 'N4-N3' | 'N2-N1' | 'keigo';
+export type CandidateLevel = 'N5' | 'N4' | 'N3' | 'N2' | 'N1';
+
+export interface ReportPreferences {
+  candidateLevel: CandidateLevel;
+  customGoal: string;
+}
 export type InterviewerPersona = 'friendly' | 'strict' | 'probing';
 export type VoiceGender = 'female' | 'male';
 export type TtsEngine = 'web-speech' | 'edge-tts';
@@ -75,6 +81,13 @@ export interface SampleAnswer {
   why_it_works: string;
 }
 
+export interface RecommendedPhrase {
+  situation: string;
+  phrase: string;
+  reading: string;
+  usage_tip: string;
+}
+
 export interface InterviewReport {
   overall_score: number;
   pass_probability: string;
@@ -84,6 +97,7 @@ export interface InterviewReport {
   corrections: LanguageCorrection[];
   cultural_tips: string[];
   sample_answers: SampleAnswer[];
+  recommended_phrases: RecommendedPhrase[];
 }
 
 export type AppScreen = 'setup' | 'planning' | 'interview' | 'evaluating' | 'report';

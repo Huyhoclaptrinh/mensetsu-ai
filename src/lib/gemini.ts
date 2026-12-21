@@ -5,6 +5,7 @@ import type {
   InterviewConfig,
   InterviewPlan,
   InterviewReport,
+  ReportPreferences,
   TurnControllerResponse,
 } from '../types';
 
@@ -26,6 +27,7 @@ const PERSONA_DESC: Record<string, string> = {
 };
 
 const LEVEL_DESC: Record<string, string> = {
+  N5: 'Very simple, beginner-friendly Japanese (JLPT N5 level): short sentences, basic vocabulary, polite Desu/Masu form only.',
   'N4-N3': 'Simple, clear vocabulary and short sentences (JLPT N4–N3 level). Avoid overly complex honorifics.',
   'N2-N1': 'Natural everyday/workplace Japanese (JLPT N2–N1 level) with standard polite form (Desu/Masu).',
   keigo: 'Authentic Japanese business Keigo (尊敬語・謙譲語・丁寧語) as used in real Japanese corporate interviews.',
@@ -236,6 +238,7 @@ export async function generateNextTurn(params: {
   maxTurns: number;
   forceNextStage: boolean;
   forceEnd: boolean;
+  inReverseStage?: boolean;
 }): Promise<TurnControllerResponse> {
   const {
     settings,
@@ -249,11 +252,20 @@ export async function generateNextTurn(params: {
     maxTurns,
     forceNextStage,
     forceEnd,
+    inReverseStage,
   } = params;
 
   const interviewLangName = INTERVIEW_LANG_NAME[config.interviewLang] || config.interviewLang;
   const appLangName = APP_LANG_NAME[appLang];
   const lastStageIdx = plan.stages.length - 1;
+
+  const reverseStageRule = inReverseStage
+    ? `\nREVERSE QUESTION (逆質問) STAGE RULE (VERY IMPORTANT):
+- We are currently in the candidate's Q&A stage (逆質問).
+- Do NOT end the interview after the candidate's first question!
+- If the candidate asked a question, answer their question clearly and realistically based on the JD, then ask if they have any other questions (e.g., 「他に何か質問はありますか？」 in Japanese, or "Do you have any other questions?" in English), and set action = "follow_up" with next_stage_index = ${currentStageIndex}.
+- ONLY set action = "end_interview" (delivering final closing remarks) when the candidate clearly indicates they have NO MORE questions (e.g., 「以上です」「特にありません」「大丈夫です」「もう質問はありません」「ありません」, or "No more questions" / "That's all").`
+    : '';
 
   const systemInstruction = `You are ${plan.interviewer_name}, conducting a realistic live interview.
 
@@ -266,10 +278,10 @@ LANGUAGE RULES (CRITICAL):
 INTERVIEW FLOW & STATE MACHINE RULES:
 - React naturally to what the candidate just said using authentic aizuchi (e.g., なるほど、承知しました、素晴らしいですね in Japanese) before asking the next question.
 - Choose "action":
-  1. "follow_up": Use ONLY if the candidate's answer is too short, vague, or misses key details for the current stage. Keep next_stage_index = ${currentStageIndex}.
+  1. "follow_up": Use if the candidate's answer is too short, vague, misses key details, OR if we are in reverse_question and the candidate just asked a question. Keep next_stage_index = ${currentStageIndex}.
   2. "next_stage": Use when the current stage's goal is satisfied. Set next_stage_index = ${Math.min(currentStageIndex + 1, lastStageIdx)} and smoothly transition to that stage's topic.
-  3. "end_interview": Use when the candidate has finished the reverse_question stage (or closing stage) and you are delivering the final closing remarks (thanking them and stating when results will be shared).
-${forceNextStage ? `\nHARD CONSTRAINT: follow_up_count has reached the limit (2). You MUST NOT use "follow_up". You MUST transition to stage ${Math.min(currentStageIndex + 1, lastStageIdx)} ("next_stage") or "end_interview" if at the final stage.` : ''}
+  3. "end_interview": Use ONLY when the candidate has finished reverse_question by saying they have no more questions left (or we reached the closing stage) and you are delivering the final closing remarks.${reverseStageRule}
+${forceNextStage ? `\nHARD CONSTRAINT: follow_up_count has reached the limit for this stage. You MUST NOT use "follow_up". Transition to stage ${Math.min(currentStageIndex + 1, lastStageIdx)} ("next_stage") or "end_interview" if at the final/reverse_question stage.` : ''}
 ${forceEnd ? `\nHARD CONSTRAINT: The interview has reached the maximum turns (${maxTurns}) or the closing stage. You MUST set action = "end_interview" and deliver a warm, realistic closing statement.` : ''}`;
 
   const formattedHistory = history
@@ -326,30 +338,49 @@ export async function generateInterviewReport(params: {
   appLang: AppLang;
   plan: InterviewPlan;
   history: ChatMessage[];
+  reportPrefs?: ReportPreferences;
 }): Promise<InterviewReport> {
-  const { settings, config, appLang, plan, history } = params;
+  const { settings, config, appLang, plan, history, reportPrefs } = params;
   const interviewLangName = INTERVIEW_LANG_NAME[config.interviewLang] || config.interviewLang;
   const appLangName = APP_LANG_NAME[appLang];
+  const candidateLevel = reportPrefs?.candidateLevel || 'N3';
+  const customGoal = reportPrefs?.customGoal?.trim() || '';
+
+  const levelGuidance =
+    candidateLevel === 'N5'
+      ? 'The candidate is JLPT N5 (beginner). Keep ALL "better_version", "model_answer", and "recommended_phrases" VERY SIMPLE and easy to memorize: use short Desu/Masu sentences, basic N5 words, and add hiragana readings in parentheses for kanji (e.g., 出身(しゅっしん)). Avoid complex Keigo unless it is an essential set phrase like よろしくお願いいたします.'
+      : candidateLevel === 'N4'
+        ? 'The candidate is JLPT N4. Use clear, polite Desu/Masu Japanese with simple connectors (から、ので、〜たいです) and include furigana for harder kanji. Keep sentences practical and easy to speak.'
+        : candidateLevel === 'N3'
+          ? 'The candidate is JLPT N3. Use natural polite Japanese (丁寧語) and basic workplace expressions suitable for this interview.'
+          : 'The candidate is JLPT N2–N1. Use natural business Japanese and proper Keigo (尊敬語・謙譲語) expected in Japanese interviews.';
 
   const systemInstruction = `You are a senior Japanese recruitment coach and language tutor evaluating a completed mock interview.
 
+CANDIDATE LEVEL & PERSONALIZATION (STRICTLY FOLLOW):
+- Candidate Self-Reported Level: JLPT ${candidateLevel}
+- Guidance: ${levelGuidance}
+${customGoal ? `- Candidate's Custom Request: "${customGoal}" — Prioritize addressing this request throughout your corrections, sample answers, and recommended phrases!` : ''}
+
 LANGUAGE SEPARATION RULES (STRICTLY ENFORCE):
-- "pass_probability", "summary", "strengths", "improvements", "corrections[].explanation", "cultural_tips", and "sample_answers[].why_it_works" MUST be written in ${appLangName}.
-- "corrections[].user_said", "corrections[].better_version", "sample_answers[].question", and "sample_answers[].model_answer" MUST be written in ${interviewLangName}.
+- "pass_probability", "summary", "strengths", "improvements", "corrections[].explanation", "cultural_tips", "sample_answers[].why_it_works", "recommended_phrases[].situation", and "recommended_phrases[].usage_tip" MUST be written in ${appLangName}.
+- "corrections[].user_said", "corrections[].better_version", "sample_answers[].question", "sample_answers[].model_answer", and "recommended_phrases[].phrase" MUST be written in ${interviewLangName}.
+- "recommended_phrases[].reading" should provide hiragana/romaji reading (for Japanese) or pronunciation/key-phrase hint (for English).
 
 EVALUATION AXES:
 1. Overall Score (0-100) & Pass Probability estimate based on JD match, clarity, and communication.
-2. Language & Keigo Corrections: Pick up to 5 real sentences the candidate actually spoke that can be improved in naturalness, grammar, or Japanese Keigo (敬語). Do NOT invent sentences the candidate didn't say.
-3. Content & Japanese Cultural Etiquette: Evaluate relevance to the JD, quality of reverse questions (逆質問), politeness, and any Japanese workplace cultural pitfalls.
-4. Model Sample Answers: Provide 2 polished sample answers in ${interviewLangName} for the questions where the candidate hesitated or gave weak answers.`;
+2. Language Corrections (Level-Appropriate): Pick up to 5 real sentences the candidate actually spoke that can be improved. Adapt "better_version" to JLPT ${candidateLevel} so the candidate can realistically say it! Do NOT invent sentences the candidate didn't say.
+3. Content & Japanese Cultural Etiquette: Evaluate relevance to the JD, quality of reverse questions (逆質問), politeness, and Japanese workplace cultural tips.
+4. Model Sample Answers: Provide 2 polished, level-appropriate (${candidateLevel}) sample answers in ${interviewLangName} for the questions where the candidate hesitated or gave weak answers.
+5. Recommended Interview Phrases (Cheat Sheet): Provide 4–5 practical, ready-to-use sentences tailored specifically to THIS interview type (${config.interviewType}) and JD at JLPT ${candidateLevel} level (e.g., self-intro, motivation, shift/experience, asking a reverse question, closing).`;
 
   const formattedHistory = history
     .map((m, idx) => `[Turn ${idx + 1}] ${m.role === 'interviewer' ? 'Interviewer' : 'Candidate'}: ${m.text}`)
     .join('\n');
 
   const userPrompt = `Interview Type: ${config.interviewType}
-Target Level: ${config.level}
-Interviewer Persona: ${config.persona}
+Candidate Level for Feedback: JLPT ${candidateLevel}
+${customGoal ? `Candidate Custom Feedback Request: ${customGoal}\n` : ''}Interviewer Persona: ${config.persona}
 Role Summary: ${plan.role_summary}
 
 Job Description (JD):
@@ -393,6 +424,19 @@ Return the complete evaluation report as structured JSON.`;
           required: ['question', 'model_answer', 'why_it_works'],
         },
       },
+      recommended_phrases: {
+        type: 'ARRAY',
+        items: {
+          type: 'OBJECT',
+          properties: {
+            situation: { type: 'STRING' },
+            phrase: { type: 'STRING' },
+            reading: { type: 'STRING' },
+            usage_tip: { type: 'STRING' },
+          },
+          required: ['situation', 'phrase', 'reading', 'usage_tip'],
+        },
+      },
     },
     required: [
       'overall_score',
@@ -403,6 +447,7 @@ Return the complete evaluation report as structured JSON.`;
       'corrections',
       'cultural_tips',
       'sample_answers',
+      'recommended_phrases',
     ],
   };
 
