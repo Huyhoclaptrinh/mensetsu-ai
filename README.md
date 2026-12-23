@@ -1,38 +1,38 @@
-# Mensetsu AI — Hệ thống luyện phỏng vấn tiếng Nhật 0đ
+# Mensetsu AI — Free Japanese Interview Practice System
 
-**Mensetsu AI** là ứng dụng mô phỏng phỏng vấn tiếng Nhật (và tiếng Anh) theo kiến trúc **Thin Client + Free-Tier Cloud APIs**, chạy mượt trên máy yếu với chi phí **0đ**.
+**Mensetsu AI** is a Japanese (and English) mock interview application built with a **Thin Client + Free-Tier Cloud APIs** architecture, designed to run smoothly on low-spec machines at **$0 cost**.
 
-## Kiến trúc & Tech Stack 0đ
+## Architecture & Free-Tier Tech Stack
 
-| Thành phần | Giải pháp 0đ | Ghi chú |
+| Component | Free-Tier Solution | Notes |
 | --- | --- | --- |
-| **Đọc JD từ link** | **Jina Reader** (`https://r.jina.ai/<URL>`) | Tự động bóc tách JD dạng Markdown sạch; tự fallback sang ô dán text nếu web chặn bot. |
-| **Não bộ (LLM)** | **Gemini API Free Tier** (`gemini-3.5-flash-lite` / `gemini-3.8-flash`) | Dùng **Structured Output (JSON Schema)** cho cả 3 giai đoạn: Lập kịch bản, Điều phối từng lượt, và Chấm điểm cuối buổi. |
-| **Nghe giọng nói (STT)** | **Web Speech API** (`ja-JP` / `en-US`) + **Groq Whisper** (`whisper-large-v3`) | Push-to-Talk (giữ phím `Space` hoặc nút Micro) có phụ đề realtime. |
-| **Đọc giọng nói (TTS)** | **Web Speech API** (Giai đoạn 1) + **Edge TTS** (Giai đoạn 2) | Hỗ trợ giọng Nhật Neural tự nhiên (`ja-JP-NanamiNeural`, `ja-JP-KeitaNeural`) và chỉnh tốc độ `0.85x – 1.15x`. |
-| **Đa ngôn ngữ tách biệt** | `interview_lang` (`ja-JP`, `en-US`) & `app_lang` (`vi`, `en`, `ja`) | Đổi ngôn ngữ giao diện & ngôn ngữ giải thích lỗi tức thì mà không ảnh hưởng ngôn ngữ phỏng vấn. |
+| **JD URL Extraction** | **Jina Reader** (`https://r.jina.ai/<URL>`) | Automatically parses job descriptions into clean Markdown; falls back to pasting raw text if the site blocks bots. |
+| **LLM Engine** | **Gemini API Free Tier** (`gemini-3.5-flash-lite` / `gemini-3.8-flash`) | Uses **Structured Output (JSON Schema)** across all 3 stages: Interview Planning, Turn-by-Turn Control, and Post-Interview Evaluation. |
+| **Speech-to-Text (STT)** | **Web Speech API** (`ja-JP` / `en-US`) + **Groq Whisper** (`whisper-large-v3`) | Push-to-Talk (hold `Space` or the Mic button) with live captions. |
+| **Text-to-Speech (TTS)** | **Web Speech API** (Phase 1) + **Edge TTS** (Phase 2) | Supports natural Japanese Neural voices (`ja-JP-NanamiNeural`, `ja-JP-KeitaNeural`) with adjustable speed (`0.85x – 1.15x`). |
+| **Decoupled Languages** | `interview_lang` (`ja-JP`, `en-US`) & `app_lang` (`vi`, `en`, `ja`) | Switch UI and feedback explanation languages on the fly without affecting the interview language. |
 
-## Cơ chế phỏng vấn "như thật" (State Machine + Structured Output)
+## Realistic Interview Flow (State Machine + Structured Output)
 
-1. **Setup:** Chọn loại phỏng vấn (`Baito`, `Shukatsu`, `Tech/IT`, `Tự do`), dán link hoặc nội dung JD, chọn trình độ (`N4-N3`, `N2-N1`, `Keigo`), tính cách (`Thân thiện`, `Nghiêm khắc`, `Hỏi xoáy`) và giọng nói.
-2. **Pre-Interview Planner:** Gọi Gemini **1 lần duy nhất** để sinh kịch bản 6 chặng phù hợp với JD (ví dụ Baito: `greeting` → `motivation` → `shift_logistics` → `experience_scenario` → `reverse_question` → `closing`).
-3. **Turn-by-Turn Controller:** Mỗi lượt trả lời được kiểm soát cứng bởi State Machine (`src/lib/stateMachine.ts`):
-   - Tối đa **2 lần hỏi xoáy (`follow_up`)** cho mỗi chặng — vượt quá sẽ tự ép chuyển sang chặng kế tiếp.
-   - Giới hạn tối đa **12 lượt** để đảm bảo buổi phỏng vấn kết thúc gọn gàng, tự khóa mic và hiện nút **Xem đánh giá chi tiết**.
-4. **Post-Interview Report:** Chấm điểm 0–100, ước tính khả năng đậu, bảng sửa lỗi tiếng Nhật & kính ngữ (`Bạn đã nói` → `Cách nói tự nhiên hơn` → `Giải thích`), mẹo văn hóa Nhật và câu trả lời mẫu.
+1. **Setup:** Choose the interview type (`Baito`, `Shukatsu`, `Tech/IT`, `Custom`), paste a JD URL or text, and configure Japanese level (`N4-N3`, `N2-N1`, `Keigo`), interviewer persona (`Friendly`, `Strict`, `Probing`), and voice.
+2. **Pre-Interview Planner:** Calls Gemini **once** to generate a 6-stage interview plan tailored to the JD (e.g., for Baito: `greeting` → `motivation` → `shift_logistics` → `experience_scenario` → `reverse_question` → `closing`).
+3. **Turn-by-Turn Controller:** Every response is strictly governed by a State Machine (`src/lib/stateMachine.ts`):
+   - At most **2 follow-up questions (`follow_up`)** per stage — exceeding this forces a transition to the next stage.
+   - Hard cap of **12 turns** so the interview wraps up cleanly, automatically locking the mic and displaying the **View Detailed Evaluation** button.
+4. **Post-Interview Report:** Provides a 0–100 score, pass likelihood estimate, Japanese & Keigo correction table (`What you said` → `More natural phrasing` → `Explanation`), Japanese cultural tips, and sample answers.
 
 ---
 
-## Chạy cục bộ (Giai đoạn 1 — 100% Frontend)
+## Local Setup (Phase 1 — 100% Frontend)
 
 ```bash
 npm install
 npm run dev
 ```
 
-Mở trình duyệt tại `http://localhost:5173`, bấm **Cài đặt API** ở góc trên bên phải và nhập **Gemini API Key** (lấy miễn phí tại [Google AI Studio](https://aistudio.google.com/apikey)). Key chỉ được lưu trong `localStorage` của trình duyệt.
+Open `http://localhost:5173` in your browser, click **API Settings** in the top-right corner, and enter your **Gemini API Key** (free from [Google AI Studio](https://aistudio.google.com/apikey)). The key is stored only in your browser's `localStorage`.
 
-## Chạy Backend tùy chọn (Giai đoạn 2 — Edge TTS, Groq Whisper & Scrape không CORS)
+## Optional Backend Setup (Phase 2 — Edge TTS, Groq Whisper & CORS-Free Scraping)
 
 ```bash
 cd backend
@@ -42,9 +42,9 @@ pip install -r requirements.txt
 uvicorn main:app --reload --port 8000
 ```
 
-Sau đó mở **Cài đặt API** trên web, nhập `http://localhost:8000` vào mục **Backend URL** và chọn **Edge TTS** để dùng giọng Nhật Neural cực tự nhiên.
+Then open **API Settings** in the web app, enter `http://localhost:8000` in **Backend URL**, and select **Edge TTS** for natural Japanese Neural voices.
 
-## Deploy miễn phí (0đ)
+## Free Deployment ($0)
 
-- **Frontend:** Push repo lên GitHub → Import vào **Vercel** hoặc **Cloudflare Pages** (Framework: Vite, Build command: `npm run build`, Output: `dist`).
-- **Backend (tùy chọn):** Tạo Space mới kiểu **Docker** trên **Hugging Face Spaces**, upload thư mục `backend/` (đã có sẵn `Dockerfile` mở port `7860`).
+- **Frontend:** Push the repo to GitHub → Import into **Vercel** or **Cloudflare Pages** (Framework: Vite, Build command: `npm run build`, Output: `dist`).
+- **Backend (optional):** Create a new **Docker** Space on **Hugging Face Spaces** and upload the `backend/` directory (includes a `Dockerfile` exposing port `7860`).
